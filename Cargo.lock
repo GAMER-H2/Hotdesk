@@ -434,6 +434,7 @@ dependencies = [
 [[package]]
 name = "dmfl-compiler"
 version = "0.1.0"
+source = "git+https://github.com/GAMER-H2/dmfl#d5b7f0af381d509a03c78da44300e14e2b6fb760"
 dependencies = [
  "dmfl-scene",
  "wasm-encoder",
@@ -442,6 +443,7 @@ dependencies = [
 [[package]]
 name = "dmfl-runtime"
 version = "0.1.0"
+source = "git+https://github.com/GAMER-H2/dmfl#d5b7f0af381d509a03c78da44300e14e2b6fb760"
 dependencies = [
  "anyhow",
  "dmfl-scene",
@@ -456,6 +458,7 @@ dependencies = [
 [[package]]
 name = "dmfl-scene"
 version = "0.1.0"
+source = "git+https://github.com/GAMER-H2/dmfl#d5b7f0af381d509a03c78da44300e14e2b6fb760"
 dependencies = [
  "anyhow",
  "postcard",
@@ -467,6 +470,7 @@ dependencies = [
 [[package]]
 name = "dmfl-sdk"
 version = "0.1.0"
+source = "git+https://github.com/GAMER-H2/dmfl#d5b7f0af381d509a03c78da44300e14e2b6fb760"
 dependencies = [
  "anyhow",
  "dmfl-compiler",
@@ -477,6 +481,7 @@ dependencies = [
 [[package]]
 name = "dmfl-ui-host"
 version = "0.1.0"
+source = "git+https://github.com/GAMER-H2/dmfl#d5b7f0af381d509a03c78da44300e14e2b6fb760"
 dependencies = [
  "anyhow",
  "dmfl-runtime",
@@ -1246,6 +1251,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lift"
 version = "0.1.0"
+source = "git+https://github.com/GAMER-H2/lift#fe68637ea9cb77b13737a1190d0817201d95b826"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1706,6 +1712,7 @@ dependencies = [
 [[package]]
 name = "porthole-ipc"
 version = "0.1.0"
+source = "git+https://github.com/GAMER-H2/porthole#3d6985c4526f9f4016d663574c61a6d0cec362ed"
 dependencies = [
  "anyhow",
  "postcard",
