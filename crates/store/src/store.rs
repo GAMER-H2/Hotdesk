@@ -62,8 +62,14 @@ impl Store {
         self.root.join(&s[..2]).join(&s[2..])
     }
 
+    /// An empty file is what a power cut leaves of a chunk that was just written.
     pub fn has(&self, h: &Hash) -> bool {
-        self.path(h).exists()
+        self.path(h).metadata().is_ok_and(|m| m.len() > 0)
+    }
+
+    /// Forgets a chunk that turned out to be damaged, so it can be stored again.
+    pub fn discard(&self, h: &Hash) {
+        let _ = std::fs::remove_file(self.path(h));
     }
 
     /// Stores data and returns its hash, and whether it was new. A durable one survives a power cut once this returns.

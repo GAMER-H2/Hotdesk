@@ -260,6 +260,18 @@ mod tests {
     use crate::Store;
 
     #[test]
+    fn a_chunk_that_a_power_cut_emptied_is_stored_again() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(t.path()).unwrap();
+        let (h, _) = store.put(b"data", false).unwrap();
+        let s = h.hex();
+        fs::write(t.path().join(&s[..2]).join(&s[2..]), b"").unwrap();
+        assert!(!store.has(&h) && store.read(&h).is_err());
+        assert_eq!(store.put(b"data", false).unwrap(), (h, true));
+        assert_eq!(store.read(&h).unwrap(), b"data");
+    }
+
+    #[test]
     fn a_folder_survives_the_round_trip() {
         let t = tempfile::tempdir().unwrap();
         let (a, b) = (t.path().join("a"), t.path().join("b"));

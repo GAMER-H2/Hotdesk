@@ -23,7 +23,9 @@ fi
 # Commas would end a value, and spaces an argument.
 name=$(printf %s "${NAME:-Virtual PC}" | tr -c 'A-Za-z0-9.\n-' _)
 
-exec qemu-system-x86_64 -name "$name" -machine q35 $cpu -smp "${CPUS:-4}" -m "${MEMORY:-3G}" -nodefaults -no-user-config \
+# Stopping the container presses the power button, so nothing on the PC's disk is cut short.
+trap 'echo system_powerdown | socat - unix-connect:/run/monitor.sock >/dev/null' TERM INT
+qemu-system-x86_64 -name "$name" -machine q35 $cpu -smp "${CPUS:-4}" -m "${MEMORY:-3G}" -nodefaults -no-user-config \
   -kernel /pc/vmlinuz -initrd /pc/initrd \
   -append "root=/dev/vda rootfstype=erofs ro systemd.volatile=overlay console=ttyS0 quiet systemd.show_status=0 systemd.journald.forward_to_console=1 hotdesk.server=${SERVER:-server} hotdesk.token=$TOKEN hotdesk.name=$name systemd.hostname=$name $APPEND" \
   -drive file=/pc/root.erofs,format=raw,if=virtio,readonly=on \
@@ -31,4 +33,7 @@ exec qemu-system-x86_64 -name "$name" -machine q35 $cpu -smp "${CPUS:-4}" -m "${
   -netdev user,id=net -device virtio-net-pci,netdev=net \
   -device virtio-tablet-pci -device virtio-keyboard-pci -device virtio-rng-pci \
   -device virtio-serial-pci -chardev socket,id=shell,path=/run/shell.sock,server=on,wait=off -device virtconsole,chardev=shell \
-  $gpu -vga none -vnc 127.0.0.1:0,websocket=127.0.0.1:5700 -serial stdio -monitor unix:/run/monitor.sock,server=on,wait=off </dev/null
+  $gpu -vga none -vnc 127.0.0.1:0,websocket=127.0.0.1:5700 -serial stdio -monitor unix:/run/monitor.sock,server=on,wait=off </dev/null &
+pc=$!
+while kill -0 $pc 2>/dev/null; do wait $pc && end=0 || end=$?; done
+exit $end

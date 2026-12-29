@@ -452,13 +452,17 @@ fn load(ctx: &Ctx, app: &str) -> Local {
     fs::read(meta(ctx, app)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// What this says about the folder has to hold after a power cut too, so the files in it go to the disk first.
 fn save(ctx: &Ctx, l: &Local) -> Result<()> {
     let at = meta(ctx, &l.app);
+    let folder = fs::File::open(at.parent().unwrap())?;
+    rustix::fs::syncfs(&folder)?;
     let tmp = at.with_extension("tmp");
     let mut f = fs::File::create(&tmp)?;
     std::io::Write::write_all(&mut f, &serde_json::to_vec(l)?)?;
     f.sync_all()?;
-    Ok(fs::rename(tmp, at)?)
+    fs::rename(tmp, at)?;
+    Ok(folder.sync_all()?)
 }
 
 struct State {
@@ -486,22 +490,31 @@ impl State {
             None => Manifest::default(),
         };
         // Looks at every file, but reads only those that aren't as they were left.
-        let missing: Vec<Hash> = m.chunks().map(|p| p.hash).filter(|h| !ctx.store.has(h)).collect::<HashSet<_>>().into_iter().collect();
-        for part in missing.chunks(64) {
-            download(ctx, part).await?;
-        }
-        let (c, d, i, list) = (ctx.clone(), dir.clone(), std::mem::take(&mut local.index), m.clone());
-        let index = tokio::task::spawn_blocking(move || {
-            for o in OUTSIDE {
-                let p = d.join(o);
-                // Only empty mount points.
-                let _ = fs::remove_dir(p);
+        // A chunk that is damaged on this PC is fetched again.
+        let mut tries = 0;
+        let index = loop {
+            let missing: Vec<Hash> = m.chunks().map(|p| p.hash).filter(|h| !ctx.store.has(h)).collect::<HashSet<_>>().into_iter().collect();
+            for part in missing.chunks(64) {
+                download(ctx, part).await?;
             }
-            let index = restore(&d, &list, &i, &|h| c.store.read(h))?;
-            own(&d, c.user)?;
-            anyhow::Ok(index)
-        })
-        .await??;
+            let (c, d, i, list) = (ctx.clone(), dir.clone(), local.index.clone(), m.clone());
+            let r = tokio::task::spawn_blocking(move || {
+                for o in OUTSIDE {
+                    let p = d.join(o);
+                    // Only empty mount points.
+                    let _ = fs::remove_dir(p);
+                }
+                let index = restore(&d, &list, &i, &|h| c.store.read(h).inspect_err(|_| c.store.discard(h)))?;
+                own(&d, c.user)?;
+                anyhow::Ok(index)
+            })
+            .await?;
+            match r {
+                Err(e) if tries < 20 => tracing::warn!("{app}: {e:#}"),
+                r => break r?,
+            }
+            tries += 1;
+        };
         local = Local { app: app.into(), version, manifest: manifest.map(|h| h.hex()), index, open: true };
         save(ctx, &local)?;
         prepare(&dir, ctx.user)?;
@@ -513,6 +526,7 @@ impl State {
         let (m, index) = look(ctx, &self.dir, &self.local.index, procs).await?;
         let bytes = m.encode();
         let hash = Hash::of(&bytes);
+        let quiet = !release && self.local.index == index;
         self.local.index = index;
         let same = self.local.manifest.as_deref() == Some(&hash.hex()) || self.local.manifest.is_none() && m.entries.is_empty();
         if !same || release {
@@ -521,6 +535,8 @@ impl State {
             let Response::Version(v) = call(&ctx.link, Class::Data, &Request::Commit { lease: self.lease, base: self.local.version, manifest: bytes, release }).await? else { bail!("unexpected answer") };
             self.there = m.chunks().map(|p| p.hash).collect();
             (self.local.version, self.local.manifest) = (v, Some(hash.hex()));
+        } else if quiet {
+            return Ok(());
         }
         self.local.open = !release;
         save(ctx, &self.local)
