@@ -427,7 +427,8 @@ impl Server {
         };
         tracing::info!("{} is gone: {why}", h.name);
         conn.close(0u32.into(), b"");
-        (writer.abort(), streams.abort());
+        writer.abort();
+        streams.abort();
         let current = {
             let mut l = self.links.lock().unwrap();
             let mine = l.get(&me).is_some_and(|x| x.0.stable_id() == conn.stable_id());
@@ -495,7 +496,7 @@ impl Server {
                             let r = tokio::task::spawn_blocking(move || s.store.read_zstd(&hash)).await?;
                             match r {
                                 Ok(zstd) => wire::send(&mut tx, &Response::Chunk { hash, zstd }).await?,
-                                Err(_) => return Ok(wire::send(&mut tx, &Response::Error(Failure::NotFound)).await?),
+                                Err(_) => return wire::send(&mut tx, &Response::Error(Failure::NotFound)).await,
                             }
                         }
                     }

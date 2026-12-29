@@ -131,3 +131,24 @@ fn many_files_can_be_opened_at_once() {
     within("every file", 60, || std::fs::read(s.home().join("finished")).ok().filter(|t| t == b"done\n"));
     within("the rest of the app", 20, || (a.status()["chunks"][0].as_u64().unwrap() > 3000).then_some(()));
 }
+
+/// Programs from before Wayland get an X server of their own.
+#[test]
+fn an_x11_app_runs() {
+    let dir = folder();
+    let s = Server::new(dir.path());
+    let p = package(dir.path());
+    std::fs::write(Path::new(&p).join("files/bin/begin"), "#!/bin/sh\nxmessage -title Old -geometry 300x100 -default okay hello && echo typed > $HOME/Files/typed\n").unwrap();
+    let about = std::fs::read_to_string(Path::new(&p).join("hotdesk.json")).unwrap();
+    std::fs::write(Path::new(&p).join("hotdesk.json"), about.replace("\"documents\"", "\"documents\", \"x11\"")).unwrap();
+    s.run(&["import", &p]);
+    let mut a = Pc::new(&s, "Desk PC", (1280, 720));
+    a.live();
+    a.launch("shell");
+    let (_, r) = a.wait_window("Old");
+    pause(1000);
+    a.shot("app-x11");
+    a.to(r.x + 150.0, r.y + 80.0);
+    a.text("\n");
+    until("the key", || std::fs::read(s.home().join("typed")).ok().filter(|t| t == b"typed\n"));
+}

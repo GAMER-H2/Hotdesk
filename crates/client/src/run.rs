@@ -54,6 +54,8 @@ pub enum Tell {
     /// Its lease was lost, and everything is safe now, so it may start again.
     Again { app: String },
     Ended { run: RunId, error: Option<String> },
+    /// One that was asked for is here.
+    Picture,
 }
 
 pub enum Order {
@@ -93,6 +95,21 @@ pub async fn call(link: &Link, class: Class, r: &Request) -> Result<Response> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Where a picture is on this PC, or will be once it was fetched.
+pub fn picture(ctx: &Arc<Ctx>, h: Hash) -> Option<PathBuf> {
+    let at = ctx.data.join("blobs").join(h.hex());
+    if at.exists() {
+        return Some(at);
+    }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        if blob(&ctx, h).await.is_ok() {
+            let _ = ctx.tell.send(Tell::Picture);
+        }
+    });
+    None
 }
 
 async fn blob(ctx: &Ctx, h: Hash) -> Result<Vec<u8>> {

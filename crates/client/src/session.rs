@@ -302,7 +302,11 @@ impl Session {
                     p::WinKind::Native
                 }
                 Content::Hosted { client, local, .. } if client == self.me => p::WinKind::Local(local),
-                Content::Hosted { client, .. } => p::WinKind::Elsewhere { host: d.clients.iter().find(|c| c.id == client).map_or("another PC".into(), |c| c.name.clone()) },
+                Content::Hosted { client, .. } => {
+                    let host = d.clients.iter().find(|c| c.id == client).map_or("another PC".into(), |c| c.name.clone());
+                    let icon = d.apps.iter().find(|a| a.id == w.app).and_then(|a| a.icon).and_then(|h| run::picture(&self.ctx, h));
+                    p::WinKind::Elsewhere { host, icon: icon.map(|i| i.to_string_lossy().into()) }
+                }
             };
             windows.push(p::Win { id: w.id, title: w.title.clone(), kind, rect: rect(w.rect), z: w.z, state: state(w.state) });
         }
@@ -423,6 +427,7 @@ impl Session {
                 }
             }
             Tell::Again { app } => self.act(Action::Launch { app, file: None }),
+            Tell::Picture => self.show(),
             Tell::Ended { run, error } => {
                 self.runs.remove(&run);
                 self.listening.remove(&run);
