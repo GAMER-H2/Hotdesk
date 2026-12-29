@@ -20,6 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use lift::link::{self, Link, Presence, Timing};
 use serde_json::json;
+use rustix::process::{Resource, getrlimit, setrlimit};
 use tokio::sync::mpsc::unbounded_channel;
 
 const HELP: &str = "\
@@ -69,6 +70,10 @@ fn main() -> Result<()> {
 async fn run() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("HOTDESK_LOG").unwrap_or("info,fuser=error".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    // Each open file of an app is open here too.
+    let mut files = getrlimit(Resource::Nofile);
+    files.current = files.maximum;
+    let _ = setrlimit(Resource::Nofile, files);
     let cfg = config::Config::load()?;
     for d in ["state", "cache", "blobs"] {
         std::fs::create_dir_all(cfg.data.join(d))?;

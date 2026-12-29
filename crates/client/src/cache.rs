@@ -337,21 +337,25 @@ impl Cache {
 
     /// Gets everything in this list that isn't here yet, in order, without getting in the way of anything else.
     pub async fn fill(self: Arc<Self>, want: Vec<(Vec<Piece>, usize)>) -> Result<()> {
-        let mut batches = vec![];
-        let (mut batch, mut bytes) = (vec![], 0);
+        let (mut batches, mut bytes) = (vec![vec![]], 0);
         for (pieces, i) in want {
-            let b = self.blob(&pieces)?;
-            for i in self.reuse(&b, b.lacks(i..i + 1))? {
-                bytes += b.pieces[i].len;
-                batch.push((b.clone(), i));
-                if bytes > 2 << 20 || batch.len() >= 256 {
-                    batches.push(std::mem::take(&mut batch));
-                    bytes = 0;
-                }
+            bytes += pieces[i].len;
+            batches.last_mut().unwrap().push((pieces, i));
+            if bytes > 2 << 20 || batches.last().unwrap().len() >= 128 {
+                batches.push(vec![]);
+                bytes = 0;
             }
         }
-        batches.push(batch);
-        let mut all = stream::iter(batches).map(|b| async { let b = b; self.fetch(Class::Background, &b).await }).buffered(4);
+        // A batch opens its files when it is its turn, because there may be more than can be open at once.
+        let get = async |batch: Vec<(Vec<Piece>, usize)>| {
+            let mut left = vec![];
+            for (pieces, i) in batch {
+                let b = self.blob(&pieces)?;
+                left.extend(self.reuse(&b, b.lacks(i..i + 1))?.into_iter().map(|i| (b.clone(), i)));
+            }
+            self.fetch(Class::Background, &left).await
+        };
+        let mut all = std::pin::pin!(stream::iter(batches).map(get).buffered(4));
         while let Some(r) = all.next().await {
             r?;
         }

@@ -143,9 +143,10 @@ pub async fn start(p: Places<'_>, procs: &Procs) -> Result<Child> {
         arg!(format!("{HOME}/Files/{f}"));
     }
 
+    // Old programs can't handle more open files than this, see `man 2 select`.
     // Waits for a line, so it is in its group before it can start anything.
     let mut c = tokio::process::Command::new("/bin/sh");
-    c.args(["-c", "read _ && exec \"$0\" \"$@\" </dev/null"]).args(&a).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    c.args(["-c", "ulimit -Sn 1024; read _ && exec \"$0\" \"$@\" </dev/null"]).args(&a).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(u) = p.user {
         c.uid(u).gid(u);
     }

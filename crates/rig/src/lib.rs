@@ -194,7 +194,9 @@ impl Pc {
     /// Starts the client, again if it was there before.
     pub fn start(&mut self, env: &[(&str, &str)]) {
         self.client = None;
-        let mut c = Command::new(program("hotdesk-client"));
+        // Few open files, so a test notices if it keeps too many.
+        let mut c = Command::new("sh");
+        c.args(["-c", "ulimit -n 800; exec \"$0\""]).arg(program("hotdesk-client"));
         c.env("PORTHOLE_SOCKET", self.dir.join("run/porthole.sock")).env("HOTDESK_DATA", self.dir.join("data")).env("HOTDESK_RUN", self.dir.join("run"));
         c.env("HOTDESK_SERVER", self.wire.addr.to_string()).env("HOTDESK_TOKEN", TOKEN).env("HOTDESK_NAME", &self.name).env("HOTDESK_SYNC_SECONDS", "1");
         c.env("HOTDESK_LOG", "info,hotdesk_client=debug,fuser=error").envs(env.iter().copied()).stdin(Stdio::null()).stderr(log(&self.dir, "client.log"));
