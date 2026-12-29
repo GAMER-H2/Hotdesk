@@ -23,7 +23,7 @@ use crate::{
     catalog::Catalog,
     desk::{Desk, Effect},
     home::Home,
-    native::{After, Ask, Natives, Resized, ShellState, poster},
+    native::{After, Ask, Natives, Resized, Running, ShellState, poster},
     pcs::Known,
     state::{Leftover, States, load, store},
 };
@@ -233,6 +233,20 @@ impl Server {
         if let Some((w, h)) = size {
             self.native_event(i, Box::new(Resized(w, h)));
         }
+    }
+
+    /// PCs hear of a window before its app has started, and a fast one asks for it too early.
+    async fn starting(&self, i: InstanceId) -> Option<Arc<Running>> {
+        for _ in 0..500 {
+            if let Some(r) = self.natives.get(i) {
+                return Some(r);
+            }
+            if !self.desk.lock().unwrap().state.windows.iter().any(|w| w.content == Content::Native(i)) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
     }
 
     pub fn native_event(&self, i: InstanceId, e: Box<dyn Any + Send>) {
@@ -474,7 +488,7 @@ impl Server {
                 if Shell::of(instance).is_some_and(|(_, c)| c != me) {
                     bail!("the shell of another PC");
                 }
-                let app = self.natives.get(instance).context("no such app")?;
+                let app = self.starting(instance).await.context("no such app")?;
                 let (out, mut from) = unbounded_channel::<Vec<u8>>();
                 app.join(me, have_revision, out.clone());
                 let writer = async {
