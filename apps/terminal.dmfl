@@ -1,0 +1,24 @@
+<script>
+  server let title = "Terminal"
+  server let rows = []
+  server let ended = false
+
+  server fn key(key, text, ctrl, alt)
+  server fn restart()
+</script>
+
+<window title={title} width=700 height=420 onkey={(e) => key(e.key, e.text, e.ctrl, e.alt)}>
+  <main>
+    {#each rows as r (r.n)}
+      <div class="row">{#each r.runs as t}<span style:color={t.fg} style:background={t.bg}>{t.text}</span>{/each}</div>
+    {/each}
+  </main>
+  {#if ended}<div class="end">The shell has ended. <button onclick={() => restart()}>Start again</button></div>{/if}
+</window>
+
+<style>
+  window { background: #17151a; }
+  main { flex: 1; padding: 6px 8px; font-family: mono; font-size: 13px; line-height: 1.3; overflow: hidden; }
+  .row { display: flex; height: 17px; white-space: nowrap; }
+  .end { display: flex; gap: 12px; align-items: center; padding: 8px 12px; color: var(--dim); }
+</style>

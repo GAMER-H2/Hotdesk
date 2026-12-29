@@ -1,0 +1,70 @@
+<script>
+  import Icon from "std/icon"
+
+  server let windows = []
+  server let spaces = []
+  server let clock = ""
+  server let date = ""
+  client let renaming = null
+  client let draft = ""
+
+  server fn activate(window)
+  server fn close(window)
+  server fn enter(space)
+  server fn addSpace()
+  server fn removeSpace(space)
+  server fn renameSpace(space, name)
+</script>
+
+<window title="Taskbar" width=1280 height=44>
+  <button class="quiet start" label="Apps" onclick={() => shell("toggle", "launcher")}>
+    <img src="icon:grid" label="" class="i"/>
+  </button>
+  <div class="tasks">
+    {#each windows as w (w.id)}
+      <button class="quiet task" class:active={w.active} class:away={w.host} class:hidden={w.hidden} label={w.title}
+          onclick={() => activate(w.id)} oncontext={() => close(w.id)}>
+        <Icon src={w.icon} name={w.app} size=20/>
+        <span>{w.title}</span>
+      </button>
+    {/each}
+  </div>
+  <div class="spaces">
+    {#each spaces as s (s.id)}
+      {#if renaming == s.id}
+        <input class="rename" bind:value={draft} autofocus label="Name of the space"
+          onsubmit={() => { renameSpace(s.id, draft); renaming = null }}
+          onkey={(e) => { if (e.key == "Escape") renaming = null }}/>
+      {:else}
+        <button class="quiet space" class:here={s.here} label={s.label}
+            onclick={() => enter(s.id)} ondblclick={() => { draft = s.name; renaming = s.id }} oncontext={() => removeSpace(s.id)}>
+          <span>{s.name}</span>
+          {#each s.people as p}<b class="who">{p}</b>{/each}
+        </button>
+      {/if}
+    {/each}
+    <button class="quiet add" label="New space" onclick={() => addSpace()}><img src="icon:plus" label="" class="s"/></button>
+  </div>
+  <div class="clock"><b>{clock}</b><span>{date}</span></div>
+</window>
+
+<style>
+  window { flex-direction: row; align-items: center; gap: 6px; padding: 0 8px; background: #19171c; border-top: 1px solid var(--line); }
+  .start { width: 40px; height: 34px; padding: 0; color: var(--accent); }
+  .i { width: 20px; height: 20px; }
+  .s { width: 14px; height: 14px; }
+  .tasks { display: flex; gap: 4px; flex: 1; min-width: 0; overflow: hidden; }
+  .task { height: 34px; padding: 0 10px 0 7px; gap: 8px; max-width: 190px; min-width: 44px; flex: 0 1 auto; justify-content: flex-start; border-bottom: 2px solid transparent; }
+  .task span { overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+  .task.active { background: var(--press); border-bottom: 2px solid var(--accent); }
+  .task.away { color: var(--dim); }
+  .task.hidden { color: var(--dim); }
+  .spaces { display: flex; gap: 2px; align-items: center; padding: 3px; border-radius: 9px; background: rgba(255, 255, 255, 0.04); }
+  .space { height: 28px; padding: 0 9px; gap: 5px; font-size: 13px; color: var(--dim); }
+  .space.here { background: var(--raised); color: var(--fg); }
+  .who { display: flex; align-items: center; justify-content: center; width: 17px; height: 17px; border-radius: 9px; font-size: 10px; background: #6f6480; color: white; }
+  .add { width: 28px; height: 28px; padding: 0; color: var(--dim); }
+  .rename { width: 110px; height: 28px; font-size: 13px; }
+  .clock { display: flex; flex-direction: column; align-items: flex-end; padding: 0 6px; font-size: 12px; line-height: 1.25; }
+  .clock span { color: var(--dim); font-size: 11px; }
+</style>

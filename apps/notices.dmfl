@@ -1,0 +1,41 @@
+<script>
+  server let prompts = []
+  server let notices = []
+
+  server fn answer(prompt, yes)
+  server fn dismiss(notice)
+  server fn clear()
+</script>
+
+<window title="Notifications" width=360 height=640>
+  {#each prompts as p (p.id)}
+    <div class="card ask">
+      <b>{p.title}</b>
+      <p>{p.text}</p>
+      <div class="buttons">
+        <button class="primary" onclick={() => answer(p.id, true)}>{p.yes}</button>
+        <button onclick={() => answer(p.id, false)}>{p.no}</button>
+      </div>
+    </div>
+  {/each}
+  {#each notices as n (n.id)}
+    <div class="card">
+      <div class="line"><b>{n.title}</b><button class="quiet x" label="Dismiss" onclick={() => dismiss(n.id)}><img src="icon:close" label="" class="s"/></button></div>
+      {#if n.text}<p>{n.text}</p>{/if}
+    </div>
+  {/each}
+  {#if notices.length > 2}<div class="end"><button onclick={() => clear()}>Clear all</button></div>{/if}
+</window>
+
+<style>
+  window { background: transparent; padding: 12px; gap: 8px; }
+  .card { display: flex; flex-direction: column; gap: 4px; padding: 11px 13px; border-radius: 10px; background: #2b2830; border: 1px solid var(--line); }
+  .ask { border: 1px solid var(--accent); }
+  .line { display: flex; align-items: center; gap: 8px; }
+  .line b { flex: 1; }
+  p { color: var(--dim); font-size: 13px; }
+  .buttons { display: flex; gap: 8px; margin-top: 6px; }
+  .x { width: 22px; height: 22px; padding: 0; }
+  .s { width: 12px; height: 12px; }
+  .end { display: flex; justify-content: flex-end; }
+</style>

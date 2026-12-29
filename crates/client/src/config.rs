@@ -1,0 +1,53 @@
+use std::path::PathBuf;
+
+use anyhow::Result;
+
+#[derive(Clone)]
+pub struct Config {
+    pub data: PathBuf,
+    pub run: PathBuf,
+    pub server: String,
+    pub name: String,
+    pub token: Option<String>,
+    pub user: Option<u32>,
+    pub cache: u64,
+    pub fill: u64,
+    pub sync: u64,
+}
+
+impl Config {
+    /// From the environment, then what was saved here, then the kernel's command line.
+    pub fn load() -> Result<Self> {
+        let boot = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let boot = |k: &str| boot.split_whitespace().find_map(|w| w.strip_prefix(&format!("hotdesk.{k}="))).map(String::from);
+        let env = |k: &str| std::env::var(format!("HOTDESK_{}", k.to_uppercase())).ok().filter(|v| !v.is_empty());
+        let root = rustix::process::getuid().is_root();
+        let data = PathBuf::from(env("data").unwrap_or("/var/lib/hotdesk-client".into()));
+        let run = PathBuf::from(env("run").unwrap_or("/run/hotdesk".into()));
+        std::fs::create_dir_all(&data)?;
+        std::fs::create_dir_all(&run)?;
+        let saved = std::fs::read_to_string(data.join("server")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+        let gb = |k: &str, or: u64| env(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(or) << 30;
+        Ok(Self {
+            server: env("server").or(saved).or(boot("server")).unwrap_or_default(),
+            name: env("name").or(boot("name")).unwrap_or(if host.is_empty() { "PC".into() } else { host }),
+            token: env("token").or(boot("token")),
+            user: if root { Some(env("user").and_then(|u| u.parse().ok()).unwrap_or(1000)) } else { None },
+            cache: gb("cache_gb", 20),
+            fill: gb("fill_gb", 3),
+            sync: env("sync_seconds").and_then(|v| v.parse().ok()).unwrap_or(10),
+            data,
+            run,
+        })
+    }
+
+    pub fn save_server(&self, a: &str) -> Result<()> {
+        Ok(std::fs::write(self.data.join("server"), a)?)
+    }
+
+    /// Which server this PC belongs to.
+    pub fn pin(&self) -> PathBuf {
+        self.data.join("server.id")
+    }
+}

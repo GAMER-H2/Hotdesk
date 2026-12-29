@@ -1,0 +1,148 @@
+//! The taskbar, the launcher and the notifications. Each client has its own, because they show where it is.
+
+use std::{any::Any, sync::Arc};
+
+use dmfl_sdk::{Cx, Logic, scene::Value};
+use lift::{Action, ClientId, Content, DeskState, NoticeId, Shell, WindowState};
+
+use super::Ask;
+use crate::desk::{self, Prompt};
+
+/// The desk as it is now, for every shell app.
+pub struct ShellState {
+    pub desk: DeskState,
+    pub prompts: Vec<Prompt>,
+    /// Apps that run somewhere: which and where.
+    pub runs: Vec<(String, ClientId)>,
+    pub server: String,
+    pub time: chrono::DateTime<chrono::Local>,
+}
+
+struct App {
+    what: Shell,
+    me: ClientId,
+    now: Option<Arc<ShellState>>,
+}
+
+pub fn make(what: Shell, me: ClientId) -> Box<dyn Logic> {
+    Box::new(App { what, me, now: None })
+}
+
+fn icon(d: &DeskState, app: &str) -> Value {
+    match app {
+        "files" => "icon:folder".into(),
+        "notes" => "icon:notes".into(),
+        "terminal" => "icon:terminal".into(),
+        _ => d.apps.iter().find(|a| a.id == app).and_then(|a| a.icon).map(|h| h.hex()).into(),
+    }
+}
+
+fn name(d: &DeskState, c: ClientId) -> String {
+    d.clients.iter().find(|x| x.id == c).map_or("another PC".into(), |c| c.name.clone())
+}
+
+impl App {
+    fn panel(&self, cx: &mut Cx, s: &ShellState) {
+        let d = &s.desk;
+        let Some(me) = d.clients.iter().find(|c| c.id == self.me) else { return };
+        let mut windows: Vec<_> = d.windows.iter().filter(|w| w.space == me.space).collect();
+        windows.sort_by_key(|w| w.id);
+        let row = |w: &&lift::Window| {
+            let host = match w.content {
+                Content::Hosted { client, .. } if client != self.me => Value::from(name(d, client)),
+                _ => Value::Null,
+            };
+            Value::map([
+                ("id", Value::from(w.id)),
+                ("title", w.title.as_str().into()),
+                ("app", d.apps.iter().find(|a| a.id == w.app).map_or(w.app.as_str(), |a| &a.name).into()),
+                ("icon", icon(d, &w.app)),
+                ("active", (me.focus == Some(w.id) && w.state != WindowState::Minimized).into()),
+                ("hidden", (w.state == WindowState::Minimized).into()),
+                ("host", host),
+            ])
+        };
+        cx.set("windows", Value::list(windows.iter().map(row)));
+        let space = |x: &lift::Space| {
+            let who: Vec<&str> = d.clients.iter().filter(|c| c.online && c.space == x.id).map(|c| c.name.as_str()).collect();
+            let label = if who.is_empty() { format!("{}, nobody here", x.name) } else { format!("{}, with {}", x.name, who.join(", ")) };
+            let initials = who.iter().map(|n| Value::from(n.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()));
+            Value::map([("id", Value::from(x.id)), ("name", x.name.as_str().into()), ("here", (x.id == me.space).into()), ("people", Value::list(initials)), ("label", label.into())])
+        };
+        cx.set("spaces", Value::list(d.spaces.iter().map(space)));
+        cx.set("clock", s.time.format("%H:%M").to_string());
+        cx.set("date", s.time.format("%a %-d %b").to_string());
+    }
+
+    fn launcher(&self, cx: &mut Cx, s: &ShellState) {
+        let d = &s.desk;
+        let row = |a: &lift::App| {
+            let at = s.runs.iter().find(|r| r.0 == a.id && r.1 != self.me).map(|r| format!("on {}", name(d, r.1)));
+            Value::map([("id", Value::from(&a.id)), ("name", a.name.as_str().into()), ("summary", a.summary.as_str().into()), ("icon", icon(d, &a.id)), ("where", at.into())])
+        };
+        cx.set("apps", Value::list(d.apps.iter().map(row)));
+        cx.set("me", name(d, self.me));
+        cx.set("host", s.server.as_str());
+    }
+
+    fn notices(&self, cx: &mut Cx, s: &ShellState) {
+        let ask = |p: &Prompt| {
+            let (title, yes, no) = match &p.kind {
+                desk::Ask::GiveAway { .. } => ("Move an app?", "Move it", "Keep it here"),
+                desk::Ask::Elsewhere { .. } => ("Already open", "Move here", "Separate profile"),
+            };
+            Value::map([("id", Value::from(p.id)), ("title", title.into()), ("text", p.text.as_str().into()), ("yes", yes.into()), ("no", no.into())])
+        };
+        cx.set("prompts", Value::list(s.prompts.iter().filter(|p| p.client == self.me).map(ask)));
+        let row = |n: &lift::Notice| Value::map([("id", Value::from(n.id)), ("title", n.title.as_str().into()), ("text", n.text.as_str().into())]);
+        cx.set("notices", Value::list(s.desk.notices.iter().rev().take(5).map(row)));
+    }
+}
+
+impl Logic for App {
+    fn call(&mut self, cx: &mut Cx, func: &str, args: &[Value], viewer: u32) {
+        let Some(s) = self.now.clone() else { return };
+        let id = args.first().map_or(0, |a| a.num() as u64);
+        let mut act = |a: Action| cx.ask(Ask::Act(viewer, a));
+        match func {
+            "activate" => {
+                let me = s.desk.clients.iter().find(|c| c.id == self.me);
+                let front = me.and_then(|c| c.focus) == Some(id) && s.desk.window(id).is_some_and(|w| w.state != WindowState::Minimized);
+                act(if front { Action::SetState { window: id, state: WindowState::Minimized } } else { Action::Raise { window: id } });
+            }
+            "close" => act(Action::Close { window: id }),
+            "enter" => act(Action::EnterSpace { space: id as u32 }),
+            "addSpace" => act(Action::CreateSpace { name: None }),
+            "removeSpace" => act(Action::CloseSpace { space: id as u32 }),
+            "renameSpace" if !args[1].text().trim().is_empty() => act(Action::RenameSpace { space: id as u32, name: args[1].text() }),
+            "launch" => act(Action::Launch { app: args[0].text(), file: None }),
+            "launchFirst" => {
+                let q = args[0].text().to_lowercase();
+                if let Some(a) = s.desk.apps.iter().find(|a| a.name.to_lowercase().contains(&q)) {
+                    act(Action::Launch { app: a.id.clone(), file: None });
+                }
+            }
+            "answer" => match s.prompts.iter().find(|p| p.id == id && p.client == self.me).map(|p| &p.kind) {
+                Some(desk::Ask::GiveAway { window, .. }) => act(Action::AnswerMove { window: *window, allow: args[1].truthy() }),
+                Some(desk::Ask::Elsewhere { .. }) => cx.ask(Ask::Elsewhere { by: viewer, prompt: id, move_it: args[1].truthy() }),
+                None => {}
+            },
+            "dismiss" => act(Action::Dismiss { notice: id }),
+            "clear" => {
+                let all: Vec<NoticeId> = s.desk.notices.iter().map(|n| n.id).collect();
+                all.into_iter().for_each(|notice| act(Action::Dismiss { notice }));
+            }
+            _ => {}
+        }
+    }
+
+    fn event(&mut self, cx: &mut Cx, e: Box<dyn Any + Send>) {
+        let Ok(s) = e.downcast::<Arc<ShellState>>() else { return };
+        match self.what {
+            Shell::Panel => self.panel(cx, &s),
+            Shell::Launcher => self.launcher(cx, &s),
+            Shell::Notices => self.notices(cx, &s),
+        }
+        self.now = Some(*s);
+    }
+}

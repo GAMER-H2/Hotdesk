@@ -1,0 +1,639 @@
+//! The one desktop that all clients share, as a plain state machine: an action goes in, changes and effects come out.
+//! The server runs actions one after another, so everyone agrees on their order and the latest one wins.
+
+use std::collections::{BTreeMap, HashMap};
+
+use lift::*;
+use serde::{Deserialize, Serialize};
+
+/// Something the rest of the server has to do.
+#[derive(Clone, Debug)]
+pub enum Effect {
+    StartNative { instance: InstanceId, app: String, file: Option<String> },
+    StopNative { instance: InstanceId },
+    Send { to: ClientId, message: ToClient },
+    /// Start this app on a client, once its release is looked up.
+    StartHosted { to: ClientId, run: RunId, app: String, space: SpaceId, file: Option<String> },
+}
+
+/// A question that only one client sees.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prompt {
+    pub id: u64,
+    pub client: ClientId,
+    pub text: String,
+    pub kind: Ask,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Ask {
+    /// Another client wants this app.
+    GiveAway { window: WindowId, to: ClientId },
+    /// The app is open elsewhere.
+    Elsewhere { app: String, file: Option<String>, run: RunId },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub client: ClientId,
+    /// With a `#` and a number, if it has a profile of its own.
+    pub app: String,
+    pub space: SpaceId,
+    pub file: Option<String>,
+    /// Where its first window goes, if it was somewhere before.
+    pub rect: Option<Rect>,
+    /// Who gets it once it has closed here.
+    pub moving: Option<ClientId>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Desk {
+    pub state: DeskState,
+    next: u64,
+    /// Whose screen a space was made for.
+    owners: BTreeMap<SpaceId, ClientId>,
+    pub screens: BTreeMap<ClientId, (u32, u32)>,
+    pub runs: BTreeMap<RunId, Run>,
+    /// What each native app shows, so it opens again after a restart.
+    pub files: BTreeMap<InstanceId, Option<String>>,
+    pub prompts: Vec<Prompt>,
+    /// Window sizes of native apps.
+    #[serde(skip)]
+    pub sizes: HashMap<String, (f32, f32)>,
+}
+
+type Out = (Vec<Change>, Vec<Effect>);
+
+const BAR: f32 = 34.0;
+
+/// The app of a run, without its profile.
+pub fn base(app: &str) -> &str {
+    app.split_once('#').map_or(app, |p| p.0)
+}
+
+impl Desk {
+    fn id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    pub fn client(&self, id: ClientId) -> Option<&Client> {
+        self.state.clients.iter().find(|c| c.id == id)
+    }
+
+    fn client_mut(&mut self, id: ClientId) -> Option<&mut Client> {
+        self.state.clients.iter_mut().find(|c| c.id == id)
+    }
+
+    fn window_mut(&mut self, id: WindowId) -> Option<&mut Window> {
+        self.state.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    fn top(&self) -> u64 {
+        self.state.windows.iter().map(|w| w.z).max().unwrap_or(0) + 1
+    }
+
+    fn online(&self, id: ClientId) -> bool {
+        self.client(id).is_some_and(|c| c.online)
+    }
+
+    fn name(&self, id: ClientId) -> String {
+        self.client(id).map_or_else(|| "another PC".into(), |c| c.name.clone())
+    }
+
+    // ---- Coming and going ---------------------------------------------------------------------------------------------
+
+    /// A client is here. `running` are the apps it kept, paused, while it was away. Returns also those that can't go on.
+    pub fn join(&mut self, id: ClientId, name: &str, screen: (u32, u32), space: Option<SpaceId>, running: &[RunId]) -> (Out, Vec<RunId>) {
+        let mut out: Out = Default::default();
+        self.screens.insert(id, screen);
+        let before = space.or(self.client(id).map(|c| c.space)).filter(|s| self.state.space(*s).is_some());
+        let mine = before.or_else(|| self.owners.iter().find(|o| *o.1 == id).map(|o| *o.0));
+        let space = match mine {
+            Some(s) => s,
+            None => self.new_space(id, name.into(), &mut out),
+        };
+        self.fit(id, &mut out);
+        let c = Client { id, name: name.into(), space, online: true, focus: None };
+        self.put_client(c, &mut out);
+        // What this client no longer runs is gone. What it runs and nobody here knows of can't go on.
+        let gone: Vec<RunId> = self.runs.iter().filter(|(r, x)| x.client == id && !running.contains(r)).map(|r| *r.0).collect();
+        for r in gone {
+            self.end(r, &mut out);
+        }
+        let lost = running.iter().filter(|r| self.runs.get(r).is_none_or(|x| x.client != id)).copied().collect();
+        (out, lost)
+    }
+
+    pub fn leave(&mut self, id: ClientId) -> Out {
+        let mut out: Out = Default::default();
+        self.prompts.retain(|p| p.client != id && !matches!(p.kind, Ask::GiveAway { to, .. } if to == id));
+        if let Some(mut c) = self.client(id).cloned() {
+            (c.online, c.focus) = (false, None);
+            self.put_client(c, &mut out);
+        }
+        out
+    }
+
+    /// The device was removed for good.
+    pub fn forget(&mut self, id: ClientId) -> Out {
+        let mut out = self.leave(id);
+        for r in self.runs.iter().filter(|r| r.1.client == id).map(|r| *r.0).collect::<Vec<_>>() {
+            self.end(r, &mut out);
+        }
+        self.state.clients.retain(|c| c.id != id);
+        self.owners.retain(|_, c| *c != id);
+        out.0.push(Change::ClientGone(id));
+        out
+    }
+
+    fn put_client(&mut self, c: Client, out: &mut Out) {
+        match self.client_mut(c.id) {
+            Some(x) if *x == c => return,
+            Some(x) => *x = c.clone(),
+            None => self.state.clients.push(c.clone()),
+        }
+        out.0.push(Change::Client(c));
+    }
+
+    fn new_space(&mut self, owner: ClientId, name: String, out: &mut Out) -> SpaceId {
+        let id = self.id() as SpaceId;
+        let (w, h) = self.screens.get(&owner).copied().unwrap_or((1280, 720));
+        let s = Space { id, name, size: (w.max(320) as f32, h.max(240) as f32) };
+        self.owners.insert(id, owner);
+        self.state.spaces.push(s.clone());
+        out.0.push(Change::Space(s));
+        id
+    }
+
+    /// Spaces follow the screen of the client they were made for.
+    fn fit(&mut self, id: ClientId, out: &mut Out) {
+        let Some((w, h)) = self.screens.get(&id).copied() else { return };
+        let size = (w.max(320) as f32, h.max(240) as f32);
+        for s in &mut self.state.spaces {
+            if self.owners.get(&s.id) == Some(&id) && s.size != size {
+                s.size = size;
+                out.0.push(Change::Space(s.clone()));
+            }
+        }
+    }
+
+    // ---- Actions ------------------------------------------------------------------------------------------------------
+
+    pub fn act(&mut self, by: ClientId, a: Action) -> Out {
+        let mut out: Out = Default::default();
+        self.run(by, a, &mut out);
+        out
+    }
+
+    fn run(&mut self, by: ClientId, a: Action, out: &mut Out) {
+        match a {
+            Action::CreateSpace { name } => {
+                let n = (1..).find(|n| !self.state.spaces.iter().any(|s| s.name == format!("Space {n}"))).unwrap();
+                let id = self.new_space(by, clean(&name.unwrap_or(format!("Space {n}"))), out);
+                self.run(by, Action::EnterSpace { space: id }, out);
+            }
+            Action::RenameSpace { space, name } => {
+                if let Some(s) = self.state.spaces.iter_mut().find(|s| s.id == space) {
+                    s.name = clean(&name);
+                    out.0.push(Change::Space(s.clone()));
+                }
+            }
+            Action::CloseSpace { space } => self.close_space(by, space, out),
+            Action::EnterSpace { space } => {
+                if self.state.space(space).is_some()
+                    && let Some(mut c) = self.client(by).cloned()
+                {
+                    (c.space, c.focus) = (space, None);
+                    self.put_client(c, out);
+                }
+            }
+            Action::Screen { w, h } => {
+                self.screens.insert(by, (w, h));
+                self.fit(by, out);
+            }
+            Action::Launch { app, file } => self.launch(by, app, file, out),
+            Action::Place { window, rect } => {
+                if [rect.x, rect.y, rect.w, rect.h].iter().all(|n| n.is_finite() && n.abs() < 100_000.0) && rect.w >= 1.0 && rect.h >= 1.0 {
+                    self.change(window, out, |w| {
+                        w.rect = rect;
+                        if w.state == WindowState::Minimized {
+                            w.state = WindowState::Normal;
+                        }
+                    });
+                }
+            }
+            Action::Raise { window } => {
+                let top = self.top();
+                self.change(window, out, |w| {
+                    w.z = top;
+                    if w.state == WindowState::Minimized {
+                        w.state = WindowState::Normal;
+                    }
+                });
+                self.focus(by, window, out);
+            }
+            Action::SetState { window, state } => self.change(window, out, |w| w.state = state),
+            Action::MoveToSpace { window, space } => {
+                if self.state.space(space).is_some() {
+                    let top = self.top();
+                    self.change(window, out, |w| (w.space, w.z) = (space, top));
+                    if let Some(Content::Hosted { run, .. }) = self.state.window(window).map(|w| w.content)
+                        && let Some(r) = self.runs.get_mut(&run)
+                    {
+                        r.space = space;
+                    }
+                }
+            }
+            Action::Close { window } => match self.state.window(window).map(|w| w.content) {
+                Some(Content::Native(instance)) => {
+                    self.remove_window(window, out);
+                    out.1.push(Effect::StopNative { instance });
+                }
+                // Its app decides, because it may have something to ask first.
+                Some(Content::Hosted { client, .. }) if self.online(client) => out.1.push(Effect::Send { to: client, message: ToClient::CloseWindow { window } }),
+                Some(Content::Hosted { client, .. }) => {
+                    let text = format!("It runs on {}, which is not connected.", self.name(client));
+                    self.notice("This window can't be closed", &text, out);
+                }
+                None => {}
+            },
+            Action::Opened { run, local, title, size } => self.opened(by, run, local, title, size, out),
+            Action::Retitle { window, title } => {
+                let title = clean(&title);
+                if self.hosted_by(window, by) {
+                    self.change(window, out, |w| w.title = title);
+                }
+            }
+            Action::Closed { window } => {
+                if self.hosted_by(window, by) {
+                    // Remembered in case the app opens on another client next.
+                    if let Some((run, rect)) = self.state.window(window).and_then(|w| if let Content::Hosted { run, .. } = w.content { Some((run, w.rect)) } else { None })
+                        && let Some(r) = self.runs.get_mut(&run)
+                        && r.moving.is_some()
+                    {
+                        r.rect.get_or_insert(rect);
+                    }
+                    self.remove_window(window, out);
+                }
+            }
+            Action::Ended { run, error } => {
+                if self.runs.get(&run).is_some_and(|r| r.client == by) {
+                    let r = self.end(run, out);
+                    if let Some(e) = error {
+                        let app = self.app_name(&r.app);
+                        self.notice(&format!("{app} has stopped"), &e, out);
+                    } else if let Some(to) = r.moving.filter(|to| self.online(*to)) {
+                        self.start(to, r.app, r.space, r.file, r.rect, out);
+                    }
+                }
+            }
+            Action::MoveHere { window } => self.move_here(by, window, out),
+            Action::AnswerMove { window, allow } => {
+                let i = self.prompts.iter().position(|p| p.client == by && matches!(p.kind, Ask::GiveAway { window: w, .. } if w == window));
+                let Some(i) = i else { return };
+                let Ask::GiveAway { to, .. } = self.prompts.remove(i).kind else { return };
+                if allow {
+                    self.give(window, to, out);
+                } else {
+                    let text = format!("{} is still using it.", self.name(by));
+                    self.tell(to, "Not moved", &text, out);
+                }
+            }
+            Action::Dismiss { notice } => {
+                self.prompts.retain(|p| p.id != notice || p.client != by);
+                if self.state.notices.iter().any(|n| n.id == notice) {
+                    self.state.notices.retain(|n| n.id != notice);
+                    out.0.push(Change::NoticeGone(notice));
+                }
+            }
+            Action::Notify { title, text } => self.notice(&title, &text, out),
+        }
+    }
+
+    fn change(&mut self, id: WindowId, out: &mut Out, f: impl FnOnce(&mut Window)) {
+        if let Some(w) = self.window_mut(id) {
+            let before = w.clone();
+            f(w);
+            if *w != before {
+                out.0.push(Change::Window(w.clone()));
+            }
+        }
+    }
+
+    fn focus(&mut self, by: ClientId, window: WindowId, out: &mut Out) {
+        if let Some(mut c) = self.client(by).cloned() {
+            c.focus = Some(window);
+            self.put_client(c, out);
+        }
+    }
+
+    fn hosted_by(&self, window: WindowId, by: ClientId) -> bool {
+        self.state.window(window).is_some_and(|w| matches!(w.content, Content::Hosted { client, .. } if client == by))
+    }
+
+    fn remove_window(&mut self, id: WindowId, out: &mut Out) {
+        if let Some(i) = self.state.windows.iter().position(|w| w.id == id) {
+            if let Content::Native(i) = self.state.windows.remove(i).content {
+                self.files.remove(&i);
+            }
+            self.prompts.retain(|p| !matches!(p.kind, Ask::GiveAway { window, .. } if window == id));
+            out.0.push(Change::WindowGone(id));
+        }
+    }
+
+    fn end(&mut self, run: RunId, out: &mut Out) -> Run {
+        let all: Vec<_> = self.state.windows.iter().filter(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run)).map(|w| w.id).collect();
+        for w in all {
+            self.remove_window(w, out);
+        }
+        self.prompts.retain(|p| !matches!(p.kind, Ask::Elsewhere { run: r, .. } if r == run));
+        self.runs.remove(&run).expect("looked up by the caller")
+    }
+
+    /// For everyone.
+    pub fn notice(&mut self, title: &str, text: &str, out: &mut Out) {
+        let n = Notice { id: self.id(), title: clean(title), text: clean(text) };
+        self.state.notices.push(n.clone());
+        out.0.push(Change::Notice(n));
+        if self.state.notices.len() > 50 {
+            out.0.push(Change::NoticeGone(self.state.notices.remove(0).id));
+        }
+    }
+
+    /// For one client. Notices are shared, so this says whom it is for if there are others.
+    fn tell(&mut self, to: ClientId, title: &str, text: &str, out: &mut Out) {
+        let others = self.state.clients.iter().any(|c| c.online && c.id != to);
+        let title = if others { format!("{}: {title}", self.name(to)) } else { title.into() };
+        self.notice(&title, text, out);
+    }
+
+    fn app_name(&self, app: &str) -> String {
+        self.state.apps.iter().find(|a| a.id == base(app)).map_or_else(|| base(app).into(), |a| a.name.clone())
+    }
+
+    fn close_space(&mut self, by: ClientId, space: SpaceId, out: &mut Out) {
+        let Some(other) = self.state.spaces.iter().find(|s| s.id != space).map(|s| s.id) else { return };
+        if self.state.space(space).is_none() {
+            return;
+        }
+        if self.state.windows.iter().any(|w| w.space == space && matches!(w.content, Content::Hosted { .. })) {
+            return self.tell(by, "The space is still in use", "Close the apps in it first.", out);
+        }
+        for w in self.state.windows.iter().filter(|w| w.space == space).map(|w| w.id).collect::<Vec<_>>() {
+            self.run(by, Action::Close { window: w }, out);
+        }
+        for c in self.state.clients.iter().filter(|c| c.space == space).cloned().collect::<Vec<_>>() {
+            // Back to one's own space, if there is one.
+            let own = self.owners.iter().find(|o| *o.1 == c.id && *o.0 != space).map_or(other, |o| *o.0);
+            self.put_client(Client { space: own, focus: None, ..c }, out);
+        }
+        self.state.spaces.retain(|s| s.id != space);
+        self.owners.remove(&space);
+        out.0.push(Change::SpaceGone(space));
+    }
+
+    // ---- Apps ---------------------------------------------------------------------------------------------------------
+
+    fn launch(&mut self, by: ClientId, app: String, file: Option<String>, out: &mut Out) {
+        let Some(a) = self.state.apps.iter().find(|a| a.id == base(&app)).cloned() else {
+            return self.tell(by, "Not installed", &format!("There is no app called {}.", clean(&app)), out);
+        };
+        let Some(space) = self.client(by).map(|c| c.space) else { return };
+        if a.native {
+            let instance = self.id();
+            let id = self.id();
+            let size = self.sizes.get(&a.id).copied().unwrap_or((640.0, 440.0));
+            let rect = self.spot(space, (size.0, size.1 + BAR));
+            let w = Window { id, space, app: a.id.clone(), title: a.name, content: Content::Native(instance), rect, z: self.top(), state: WindowState::Normal };
+            self.state.windows.push(w.clone());
+            self.files.insert(instance, file.clone());
+            out.0.push(Change::Window(w));
+            out.1.push(Effect::StartNative { instance, app: a.id, file });
+            return self.focus(by, id, out);
+        }
+        // An app has one state folder, so it runs in one place.
+        match self.runs.iter().find(|r| r.1.app == app).map(|r| (*r.0, r.1.client)) {
+            Some((run, host)) if host == by => {
+                // Already here. If it has no window yet, it is still starting.
+                if let Some(w) = self.state.windows.iter().find(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run)).map(|w| w.id) {
+                    self.run(by, Action::MoveToSpace { window: w, space }, out);
+                    self.run(by, Action::Raise { window: w }, out);
+                }
+            }
+            Some((run, host)) => {
+                let text = format!("{} is open on {}.", a.name, self.name(host));
+                self.prompts.retain(|p| p.client != by || !matches!(p.kind, Ask::Elsewhere { .. }));
+                let id = self.id();
+                self.prompts.push(Prompt { id, client: by, text, kind: Ask::Elsewhere { app, file, run } });
+            }
+            None => self.start(by, app, space, file, None, out),
+        }
+    }
+
+    fn start(&mut self, to: ClientId, app: String, space: SpaceId, file: Option<String>, rect: Option<Rect>, out: &mut Out) {
+        let run = self.id();
+        self.runs.insert(run, Run { client: to, app: app.clone(), space, file: file.clone(), rect, moving: None });
+        out.1.push(Effect::StartHosted { to, run, app, space, file });
+    }
+
+    /// Answers to [`Ask::Elsewhere`].
+    pub fn answer_elsewhere(&mut self, by: ClientId, prompt: u64, move_it: bool) -> Out {
+        let mut out: Out = Default::default();
+        let Some(i) = self.prompts.iter().position(|p| p.id == prompt && p.client == by) else { return out };
+        let Ask::Elsewhere { app, file, run } = self.prompts[i].kind.clone() else { return out };
+        self.prompts.remove(i);
+        if !move_it {
+            let n = (2..).find(|n| !self.runs.values().any(|r| r.app == format!("{}#{n}", base(&app)))).unwrap();
+            self.launch(by, format!("{}#{n}", base(&app)), file, &mut out);
+        } else if let Some(w) = self.state.windows.iter().find(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run)).map(|w| w.id) {
+            self.move_here(by, w, &mut out);
+        }
+        out
+    }
+
+    fn move_here(&mut self, by: ClientId, window: WindowId, out: &mut Out) {
+        let Some(w) = self.state.window(window).cloned() else { return };
+        let Content::Hosted { client: host, .. } = w.content else { return };
+        if host == by {
+            return;
+        }
+        if !self.online(host) {
+            // Its lease runs on until it expires, because that client may hold changes nobody else has seen.
+            let text = format!("{} is not connected. {} can move once it is back, or start with a separate profile.", self.name(host), w.title);
+            return self.tell(by, "Not moved", &text, out);
+        }
+        if self.prompts.iter().any(|p| matches!(p.kind, Ask::GiveAway { window: x, .. } if x == window)) {
+            return;
+        }
+        let text = format!("{} wants to move {} to their PC. It closes here and opens there.", self.name(by), self.app_name(&w.app));
+        let id = self.id();
+        self.prompts.push(Prompt { id, client: host, text, kind: Ask::GiveAway { window, to: by } });
+        out.1.push(Effect::Send { to: host, message: ToClient::AskMove { window, who: self.name(by) } });
+    }
+
+    fn give(&mut self, window: WindowId, to: ClientId, out: &mut Out) {
+        let Some(w) = self.state.window(window).cloned() else { return };
+        let Content::Hosted { client, run, .. } = w.content else { return };
+        if let Some(r) = self.runs.get_mut(&run) {
+            (r.moving, r.rect) = (Some(to), Some(w.rect));
+            out.1.push(Effect::Send { to: client, message: ToClient::StopApp { run } });
+        }
+    }
+
+    fn opened(&mut self, by: ClientId, run: RunId, local: u64, title: String, size: (f32, f32), out: &mut Out) {
+        let content = Content::Hosted { client: by, run, local };
+        let Some(r) = self.runs.get_mut(&run).filter(|r| r.client == by) else { return };
+        if !(size.0.is_finite() && size.1.is_finite()) || self.state.windows.iter().any(|w| w.content == content) {
+            return;
+        }
+        let (space, app, before) = (r.space, r.app.clone(), r.rect.take());
+        let size = (size.0.clamp(1.0, 20_000.0), size.1.clamp(1.0, 20_000.0));
+        let rect = before.unwrap_or_else(|| self.spot(space, size));
+        let title = if title.is_empty() { self.app_name(&app) } else { clean(&title) };
+        let w = Window { id: self.id(), space, app: base(&app).into(), title, content, rect, z: self.top(), state: WindowState::Normal };
+        self.state.windows.push(w.clone());
+        let id = w.id;
+        out.0.push(Change::Window(w));
+        self.focus(by, id, out);
+    }
+
+    /// A place for a new window: in the middle, then further down and to the right of others there.
+    fn spot(&self, space: SpaceId, size: (f32, f32)) -> Rect {
+        let (sw, sh) = self.state.space(space).map_or((1280.0, 720.0), |s| s.size);
+        let (w, h) = (size.0.min(sw), size.1.min(sh));
+        let (x0, y0) = (((sw - w) / 2.0).floor(), ((sh - h) / 2.4).floor());
+        let (rx, ry) = ((sw - w).max(1.0), (sh - h).max(1.0));
+        let at = |i: usize| Rect::new((x0 + i as f32 * 34.0) % rx, (y0 + i as f32 * 34.0) % ry, w, h);
+        let taken = |r: &Rect| self.state.windows.iter().any(|o| o.space == space && (o.rect.x - r.x).abs() < 20.0 && (o.rect.y - r.y).abs() < 20.0);
+        (0..12).map(at).find(|r| !taken(r)).unwrap_or_else(|| at(0))
+    }
+
+    /// Everyone is gone after a restart. Returns the native apps to start again.
+    pub fn wake(&mut self) -> Vec<(InstanceId, String, Option<String>)> {
+        self.prompts.clear();
+        for c in &mut self.state.clients {
+            (c.online, c.focus) = (false, None);
+        }
+        let native = self.state.windows.iter().filter_map(|w| if let Content::Native(i) = w.content { Some((i, w.app.clone())) } else { None });
+        native.map(|(i, app)| (i, app, self.files.get(&i).cloned().flatten())).collect()
+    }
+}
+
+/// Text from outside, cut to a sensible length.
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(300).collect::<String>().trim().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desk() -> Desk {
+        let mut d = Desk::default();
+        for (id, native) in [("files", true), ("firefox", false)] {
+            d.state.apps.push(App { id: id.into(), name: id.to_uppercase(), summary: String::new(), icon: None, native, size: 0 });
+        }
+        d.join(1, "Desk PC", (1920, 1036), None, &[]);
+        d.join(2, "Laptop", (1366, 724), None, &[]);
+        d
+    }
+
+    fn launch(d: &mut Desk, by: ClientId) -> RunId {
+        let (_, e) = d.act(by, Action::Launch { app: "firefox".into(), file: None });
+        let Effect::StartHosted { to, run, .. } = e[0] else { panic!("{e:?}") };
+        assert_eq!(to, by);
+        run
+    }
+
+    fn open(d: &mut Desk, by: ClientId, run: RunId) -> WindowId {
+        d.act(by, Action::Opened { run, local: 1, title: "Start page".into(), size: (900.0, 600.0) });
+        d.state.windows.last().unwrap().id
+    }
+
+    /// Clients follow changes alone, so those must add up to the same state.
+    #[test]
+    fn changes_are_complete() {
+        let mut d = desk();
+        let mut mirror = d.state.clone();
+        let mut run = 0;
+        let acts: Vec<Box<dyn Fn(RunId, &Desk) -> (ClientId, Action)>> = vec![
+            Box::new(|_, _| (1, Action::Launch { app: "files".into(), file: None })),
+            Box::new(|_, d| (2, Action::EnterSpace { space: d.state.spaces[0].id })),
+            Box::new(|_, d| (2, Action::Place { window: d.state.windows[0].id, rect: Rect::new(5.0, 5.0, 300.0, 300.0) })),
+            Box::new(|_, _| (2, Action::CreateSpace { name: None })),
+            Box::new(|_, _| (1, Action::Launch { app: "firefox".into(), file: None })),
+            Box::new(|r, _| (1, Action::Opened { run: r, local: 3, title: "x".into(), size: (500.0, 400.0) })),
+            Box::new(|_, d| (2, Action::MoveHere { window: d.state.windows[1].id })),
+            Box::new(|_, d| (1, Action::AnswerMove { window: d.state.windows[1].id, allow: false })),
+            Box::new(|_, d| (1, Action::SetState { window: d.state.windows[0].id, state: WindowState::Minimized })),
+            Box::new(|_, d| (1, Action::Raise { window: d.state.windows[0].id })),
+            Box::new(|r, _| (1, Action::Ended { run: r, error: Some("crash".into()) })),
+            Box::new(|_, d| (2, Action::Dismiss { notice: d.state.notices[0].id })),
+            Box::new(|_, d| (2, Action::CloseSpace { space: d.state.spaces[2].id })),
+            Box::new(|_, d| (2, Action::Close { window: d.state.windows[0].id })),
+        ];
+        for (i, a) in acts.iter().enumerate() {
+            let (by, a) = a(run, &d);
+            let (changes, effects) = d.act(by, a);
+            if let Some(Effect::StartHosted { run: r, .. }) = effects.first() {
+                run = *r;
+            }
+            mirror.apply(&DeskUpdate { seq: 0, by, op: 0, changes });
+            assert_eq!(mirror, d.state, "after step {i}");
+        }
+        assert!(d.state.windows.is_empty() && d.state.spaces.len() == 2);
+    }
+
+    #[test]
+    fn an_app_moves_only_with_permission_and_after_it_has_closed() {
+        let mut d = desk();
+        let run = launch(&mut d, 1);
+        let w = open(&mut d, 1, run);
+        d.act(1, Action::Place { window: w, rect: Rect::new(7.0, 8.0, 900.0, 600.0) });
+        // Nobody else can pretend to run it.
+        d.act(2, Action::Retitle { window: w, title: "mine".into() });
+        d.act(2, Action::Ended { run, error: None });
+        assert_eq!(d.state.window(w).unwrap().title, "Start page");
+
+        let (_, e) = d.act(2, Action::MoveHere { window: w });
+        assert!(matches!(&e[0], Effect::Send { to: 1, message: ToClient::AskMove { .. } }));
+        let (_, e) = d.act(2, Action::AnswerMove { window: w, allow: true });
+        assert!(e.is_empty(), "only the host can agree");
+        let (_, e) = d.act(1, Action::AnswerMove { window: w, allow: true });
+        assert!(matches!(&e[..], [Effect::Send { to: 1, message: ToClient::StopApp { run: r } }] if *r == run));
+        d.act(1, Action::Closed { window: w });
+        let (_, e) = d.act(1, Action::Ended { run, error: None });
+        let Effect::StartHosted { to: 2, run: new, .. } = e[0] else { panic!("{e:?}") };
+        let w = open(&mut d, 2, new);
+        assert_eq!(d.state.window(w).unwrap().rect.x, 7.0);
+    }
+
+    #[test]
+    fn an_app_open_elsewhere_is_offered() {
+        let mut d = desk();
+        let run = launch(&mut d, 1);
+        open(&mut d, 1, run);
+        let (c, e) = d.act(2, Action::Launch { app: "firefox".into(), file: None });
+        assert!(c.is_empty() && e.is_empty());
+        let p = d.prompts[0].id;
+        let (_, e) = d.answer_elsewhere(2, p, false);
+        assert!(matches!(&e[0], Effect::StartHosted { to: 2, app, .. } if app == "firefox#2"));
+    }
+
+    #[test]
+    fn a_client_that_returns_keeps_what_it_still_runs() {
+        let mut d = desk();
+        let a = launch(&mut d, 1);
+        open(&mut d, 1, a);
+        d.leave(1);
+        assert!(!d.client(1).unwrap().online && d.state.windows.len() == 1, "its windows stay, as placeholders");
+        let d2: Desk = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(d2.state, d.state);
+        let (_, lost) = d.join(1, "Desk PC", (1920, 1036), None, &[a, 999]);
+        assert_eq!((lost, d.state.windows.len()), (vec![999], 1));
+        d.leave(1);
+        d.join(1, "Desk PC", (1920, 1036), None, &[]);
+        assert!(d.state.windows.is_empty());
+    }
+}

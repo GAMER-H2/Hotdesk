@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Hotdesk</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#ddd6cf, #3b3640); --dim: light-dark(#6d655e, #a59dab); --accent: #d97706; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 860px; margin: 0 auto; padding: 24px 16px 60px; background: light-dark(#faf7f4, #1b181e); color: light-dark(#2a2522, #ece8ef); }
+  h1 { font-size: 22px; margin: 0; } h2 { font-size: 16px; margin: 32px 0 8px; }
+  p { margin: 4px 0; } .dim { color: var(--dim); }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .row > div { flex: 1; min-width: 200px; overflow-wrap: anywhere; }
+  button, input, select { font: inherit; padding: 5px 12px; border-radius: 7px; border: 1px solid var(--line); background: light-dark(#fff, #29252e); color: inherit; }
+  button { cursor: pointer; } button.main { background: var(--accent); border-color: var(--accent); color: #1c1206; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  form { display: flex; gap: 8px; margin: 12px 0; } form input { flex: 1; min-width: 0; }
+  #said { position: sticky; top: 0; padding: 8px 12px; border-radius: 7px; background: light-dark(#f3e3cf, #43301a); margin-top: 12px; }
+  #said:empty { display: none; }
+</style>
+<h1 id="name">Hotdesk</h1>
+<p class="dim" id="sum"></p>
+<div id="said" role="status"></div>
+<h2>PCs</h2>
+<div id="devices"></div>
+<h2>Apps</h2>
+<form id="import"><input name="what" aria-label="App on Flathub, or a folder on the server" placeholder="org.mozilla.firefox" required><button class="main">Install</button></form>
+<div id="apps"></div>
+<h2>Data of apps</h2>
+<div id="states"></div>
+<script>
+const $ = id => document.getElementById(id), size = n => n > 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.round(n / 1e6) + " MB";
+const when = t => new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+function el(tag, text, props) { const e = document.createElement(tag); if (text != null) e.textContent = text; return Object.assign(e, props); }
+async function act(cmd, ask) {
+  if (ask && !confirm(ask)) return;
+  try {
+    const r = await fetch("api", { method: "POST", headers: { "X-Hotdesk": "1" }, body: JSON.stringify(cmd) }), j = await r.json();
+    $("said").textContent = j.error ? "That didn't work: " + j.error : j.text;
+  } catch { $("said").textContent = "The server doesn't answer."; }
+  load();
+}
+const button = (text, cmd, ask, main) => el("button", text, { onclick: () => act(cmd, ask), className: main ? "main" : "" });
+function row(title, text, ...buttons) {
+  const r = el("div", null, { className: "row" }), d = el("div");
+  d.append(el("strong", title), el("p", text, { className: "dim" }));
+  r.append(d, ...buttons);
+  return r;
+}
+let last = "";
+async function load() {
+  let s;
+  try { s = await (await fetch("api")).json(); } catch { $("sum").textContent = "The server doesn't answer."; last = ""; return; }
+  const text = JSON.stringify(s);
+  if (text === last || document.activeElement?.tagName === "SELECT") return;
+  last = text;
+  $("name").textContent = s.server || "Hotdesk";
+  $("sum").textContent = `Hotdesk ${s.version}. ${size(s.stored)} stored.`;
+  $("devices").replaceChildren(...s.devices.map(d => row(d.name,
+    `${d.code}. ${d.online ? "Online" : d.approved ? "Last seen " + when(d.seen) : "Wants to join. Check that it shows this code"}.`,
+    ...d.approved ? [] : [button("Let it in", { do: "approve", code: d.code }, null, true)],
+    button(d.approved ? "Remove" : "Refuse", { do: "revoke", id: d.id }, d.approved && `Lock ${d.name} out? Changes it hasn't sent yet are lost.`))));
+  if (!s.devices.length) $("devices").append(el("p", "None yet. Start a client with this server's address.", { className: "dim" }));
+  $("apps").replaceChildren(...Object.entries(s.jobs).map(([k, v]) => row(k, v + "…")), ...s.apps.map(a => row(a.name, `${a.id} ${a.version}, ${size(a.size)}`,
+    button("Update", { do: "import", what: a.id }), ...a.older ? [button("Roll back", { do: "rollback", app: a.id })] : [],
+    button("Remove", { do: "remove", app: a.id }, `Remove ${a.name}? Its data is kept.`))));
+  $("states").replaceChildren(...s.states.map(x => {
+    const pick = el("select", null, { ariaLabel: "Version" });
+    for (const v of x.kept) pick.append(el("option", `Kept from another PC, ${when(v.time)}`, { value: v.hash }));
+    for (const v of x.versions) pick.append(el("option", `Version ${v.version}, ${when(v.time)}`, { value: v.hash }));
+    const b = el("button", "Restore", { onclick: () => act({ do: "restore", app: x.app, version: pick.value }, "Make this version the current one?") });
+    return row(x.app, x.on ? `In use on ${x.on}.` : x.kept.length ? "There are changes that were never merged." : "Not in use.", ...x.on || !pick.options.length ? [] : [pick, b]);
+  }));
+  if (!s.states.length) $("states").append(el("p", "Nothing yet.", { className: "dim" }));
+}
+$("import").onsubmit = e => { e.preventDefault(); act({ do: "import", what: e.target.what.value.trim() }); e.target.reset(); setTimeout(load, 300); };
+load(); setInterval(load, 2000);
+</script>
+</html>

@@ -1,0 +1,176 @@
+<script>
+  import Row from "std/row"
+  import Empty from "std/empty"
+
+  server let reason = "Connecting to the server"
+  server let address = ""
+  server let since = ""
+  server let canWake = false
+  server let note = ""
+  server let bad = false
+  server let manager = true
+  server let devices = []
+  server let wifi = []
+  server let vpns = []
+  server let log = []
+  client let tab = "server"
+  client let draft = ""
+  client let editing = false
+  client let forget = false
+  client let secretFor = ""
+  client let secret = ""
+  client let sure = ""
+
+  server fn retry()
+  server fn wake()
+  server fn setServer(address, forget)
+  server fn scan()
+  server fn join(name, secret)
+  server fn vpn(name, on, secret)
+  server fn readLog()
+  server fn power(what)
+
+  client fn pick(name) {
+    tab = name
+    sure = ""
+    secretFor = ""
+    if (name == "network") scan()
+    if (name == "log") readLog()
+  }
+
+  client fn edit() {
+    draft = address
+    forget = false
+    editing = true
+    focus("address")
+  }
+
+  client fn save() {
+    if (draft != "") setServer(draft, forget)
+    editing = false
+  }
+
+  client fn askSecret(name) {
+    secretFor = name
+    secret = ""
+    focus("secret")
+  }
+</script>
+
+<window title="Hotdesk" width=640 height=430>
+  <header>
+    <img src="icon:server" label="" class="big"/>
+    <div class="what">
+      <h1>{reason}</h1>
+      <span class="dim">Your desktop is safe on the server. This PC carries on by itself once it is back{since}.</span>
+    </div>
+  </header>
+  <div class="body">
+    <nav>
+      <div class="tab"><Row active={tab == "server"} label="Server" onclick={() => pick("server")}>Server</Row></div>
+      <div class="tab"><Row active={tab == "network"} label="Network" onclick={() => pick("network")}>Network</Row></div>
+      <div class="tab"><Row active={tab == "log"} label="Log" onclick={() => pick("log")}>Log</Row></div>
+      <div class="tab"><Row active={tab == "power"} label="Power" onclick={() => pick("power")}>Power</Row></div>
+    </nav>
+    <main>
+      {#if tab == "server"}
+        <div class="page">
+          <div class="line">
+            <span class="key">Address</span>
+            {#if editing}
+              <input id="address" class="grow" bind:value={draft} label="Address of the server" placeholder="server or 192.168.1.10" onsubmit={() => save()}/>
+              <button class="primary" onclick={() => save()}>Save</button>
+              <button onclick={() => editing = false}>Cancel</button>
+            {:else}
+              <span class="grow">{address == "" ? "Not set" : address}</span>
+              <button onclick={() => edit()}>Change</button>
+            {/if}
+          </div>
+          {#if editing}
+            <div class="line">
+              <span class="key"></span>
+              <button class="quiet" onclick={() => forget = !forget}>{forget ? "☑" : "☐"} It is a different server</button>
+            </div>
+          {/if}
+          <div class="line">
+            <span class="key"></span>
+            <button class="primary" onclick={() => retry()}>Try now</button>
+            {#if canWake}<button onclick={() => wake()}>Wake the server</button>{/if}
+          </div>
+        </div>
+      {/if}
+      {#if tab == "network"}
+        <div class="page scroll">
+          {#if !manager}<Empty text="NetworkManager isn't running on this PC."/>{/if}
+          {#each devices as d (d.name)}
+            <div class="line"><span class="key">{d.kind}</span><span class="grow">{d.state}</span><span class="dim">{d.name}</span></div>
+          {/each}
+          {#if vpns.length > 0}<h2>VPN</h2>{/if}
+          {#each vpns as v (v.name)}
+            <div class="line">
+              <span class="grow">{v.name}</span>
+              {#if secretFor == "vpn " + v.name}
+                <input id="secret" bind:value={secret} password label="Password" placeholder="Password" onsubmit={() => { vpn(v.name, true, secret); secretFor = "" }}/>
+                <button class="primary" onclick={() => { vpn(v.name, true, secret); secretFor = "" }}>Connect</button>
+              {:else}
+                {#if v.on}<button onclick={() => vpn(v.name, false, "")}>Disconnect</button>{/if}
+                {#if !v.on}<button onclick={() => { if (v.asks) askSecret("vpn " + v.name) else vpn(v.name, true, "") }}>Connect</button>{/if}
+              {/if}
+            </div>
+          {/each}
+          {#if wifi.length > 0}<h2>Wi-Fi</h2>{/if}
+          {#each wifi as w (w.name)}
+            <div class="line">
+              <span class="grow">{w.name}</span>
+              <span class="dim">{w.on ? "Connected" : w.signal + "%"}</span>
+              {#if secretFor == "wifi " + w.name}
+                <input id="secret" bind:value={secret} password label="Password" placeholder="Password" onsubmit={() => { join(w.name, secret); secretFor = "" }}/>
+                <button class="primary" onclick={() => { join(w.name, secret); secretFor = "" }}>Join</button>
+              {:else}
+                {#if !w.on}<button onclick={() => { if (w.locked && !w.known) askSecret("wifi " + w.name) else join(w.name, "") }}>Join</button>{/if}
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if tab == "log"}
+        <div class="page scroll log">
+          {#each log as l, n}<div class="entry">{l}</div>{/each}
+          {#if log.length == 0}<Empty text="Nothing in the log."/>{/if}
+        </div>
+      {/if}
+      {#if tab == "power"}
+        <div class="page">
+          <span class="dim">Apps on this PC are paused, not closed. Turning it off closes them, and anything they had not saved is lost.</span>
+          {#if sure == ""}
+            <div class="line"><button onclick={() => sure = "restart"}>Restart</button><button onclick={() => sure = "shut down"}>Shut down</button></div>
+          {:else}
+            <div class="line"><button class="primary" onclick={() => power(sure)}>Yes, {sure}</button><button onclick={() => sure = ""}>Cancel</button></div>
+          {/if}
+        </div>
+      {/if}
+    </main>
+  </div>
+  {#if note != ""}<footer class:bad={bad}>{note}</footer>{/if}
+</window>
+
+<style>
+  window { background: #211f25; border: 1px solid var(--line); border-radius: 12px; }
+  header { display: flex; gap: 16px; padding: 20px; align-items: center; border-bottom: 1px solid var(--line); }
+  .big { width: 36px; height: 36px; flex: none; color: var(--accent); }
+  .what { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+  .dim { color: var(--dim); font-size: 13px; }
+  .body { display: flex; flex: 1; min-height: 0; }
+  nav { width: 130px; padding: 10px 8px; border-right: 1px solid var(--line); }
+  .tab { height: 32px; }
+  main { display: flex; flex: 1; min-width: 0; }
+  .page { display: flex; flex-direction: column; gap: 10px; padding: 16px; flex: 1; min-width: 0; }
+  .scroll { overflow: auto; }
+  .line { display: flex; gap: 8px; align-items: center; min-height: 32px; flex: none; }
+  .key { width: 80px; color: var(--dim); flex: none; }
+  .grow { flex: 1; min-width: 0; }
+  .log { gap: 0; font-family: mono; font-size: 11px; }
+  .entry { flex: none; color: var(--dim); }
+  footer { padding: 10px 20px; border-top: 1px solid var(--line); color: var(--dim); font-size: 13px; }
+  .bad { color: var(--bad); }
+</style>

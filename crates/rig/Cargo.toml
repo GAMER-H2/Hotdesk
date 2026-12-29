@@ -1,0 +1,17 @@
+[package]
+name = "hotdesk-rig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+porthole-ipc.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+
+[dev-dependencies]
+tokio.workspace = true

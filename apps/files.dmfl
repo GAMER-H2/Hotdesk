@@ -1,0 +1,123 @@
+<script>
+  import Row from "std/row"
+  import Empty from "std/empty"
+
+  server let path = []
+  server let files = []
+  server let error = ""
+  client let selected = null
+  client let query = ""
+  client let asking = ""
+  client let draft = ""
+  client let sure = false
+
+  server fn open(name)
+  server fn go(depth)
+  server fn makeFolder(name)
+  server fn makeNote(name)
+  server fn rename(from, to)
+  server fn remove(name)
+
+  client fn ask(what, start) {
+    asking = what
+    draft = start
+    sure = false
+    focus("draft")
+  }
+
+  client fn answer() {
+    if (draft != "") {
+      if (asking == "folder") makeFolder(draft)
+      if (asking == "note") makeNote(draft)
+      if (asking == "rename") rename(selected, draft)
+    }
+    asking = ""
+  }
+
+  client fn enter(name) {
+    selected = null
+    query = ""
+    open(name)
+  }
+
+  client fn keys(e) {
+    if (e.key == "Enter" && selected != null) enter(selected)
+    if (e.key == "F2" && selected != null) ask("rename", selected)
+    if (e.key == "Delete" && selected != null) sure = true
+    if (e.key == "Backspace" && path.length > 1) go(path.length - 2)
+    if (e.key == "Escape") { asking = ""; sure = false; selected = null }
+  }
+</script>
+
+<window title="{path[path.length - 1].name}" width=720 height=460 onkey={(e) => keys(e)}>
+  <header>
+    <button class="quiet i" label="Up" disabled={path.length < 2} onclick={() => { selected = null; go(path.length - 2) }}><img src="icon:up" label="" class="s"/></button>
+    <div class="path">
+      {#each path as p, n}
+        {#if n > 0}<span class="dim">/</span>{/if}
+        <button class="quiet crumb" onclick={() => { selected = null; go(n) }}>{p.name}</button>
+      {/each}
+    </div>
+    <input class="search" bind:value={query} placeholder="Filter" label="Filter"/>
+    <button onclick={() => ask("folder", "")}>New folder</button>
+    <button onclick={() => ask("note", "")}>New note</button>
+  </header>
+  {#if asking != ""}
+    <div class="ask">
+      <span>{asking == "rename" ? "New name" : asking == "folder" ? "Name of the folder" : "Name of the note"}</span>
+      <input id="draft" bind:value={draft} autofocus label="Name" onsubmit={() => answer()}/>
+      <button class="primary" onclick={() => answer()}>OK</button>
+      <button onclick={() => asking = ""}>Cancel</button>
+    </div>
+  {/if}
+  {#if sure}
+    <div class="ask">
+      <span class="grow">Delete {selected}? Older versions of files are kept on the server for a while.</span>
+      <button class="primary" onclick={() => { remove(selected); selected = null; sure = false }}>Delete</button>
+      <button onclick={() => sure = false}>Cancel</button>
+    </div>
+  {/if}
+  {#if error}<div class="ask bad">{error}</div>{/if}
+  <main>
+    {#each files as f (f.name) virtual 32}
+      <div class="slot" class:dimmed={query != "" && !contains(lower(f.name), lower(query))}>
+        <Row active={selected == f.name} label={f.name} onclick={() => { selected = f.name; sure = false }} ondblclick={() => enter(f.name)}>
+          <img src={f.icon} label="" class="s"/>
+          <span class="name">{f.name}</span>
+          <span class="dim size">{f.size}</span>
+          <span class="dim when">{f.when}</span>
+        </Row>
+      </div>
+    {/each}
+    {#if files.length == 0}<Empty text="This folder is empty."/>{/if}
+  </main>
+  <footer>
+    <span>{plural(files.length, "item", "items")}</span>
+    <span class="grow"></span>
+    {#if selected != null}
+      <button class="quiet" onclick={() => ask("rename", selected)}>Rename</button>
+      <button class="quiet" onclick={() => sure = true}>Delete</button>
+    {/if}
+  </footer>
+</window>
+
+<style>
+  header { display: flex; gap: 6px; padding: 8px; align-items: center; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .i { width: 30px; padding: 0; }
+  .s { width: 18px; height: 18px; flex: none; }
+  .path { display: flex; align-items: center; flex: 1; min-width: 0; overflow: hidden; }
+  .crumb { padding: 0 7px; }
+  .search { width: 130px; }
+  .ask { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: var(--raised); }
+  .ask input { flex: 1; }
+  .bad { color: var(--bad); }
+  .grow { flex: 1; }
+  main { flex: 1; overflow: auto; padding: 6px; }
+  .slot { height: 32px; transition: opacity 120ms ease-out; }
+  .dimmed { opacity: 0.25; }
+  .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .dim { color: var(--dim); font-size: 13px; }
+  .size { width: 80px; text-align: right; }
+  .when { width: 120px; text-align: right; }
+  footer { display: flex; align-items: center; height: 36px; padding: 0 12px; color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); }
+</style>

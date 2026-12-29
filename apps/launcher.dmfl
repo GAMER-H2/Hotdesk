@@ -1,0 +1,58 @@
+<script>
+  import Icon from "std/icon"
+  import Row from "std/row"
+  import Empty from "std/empty"
+
+  server let apps = []
+  server let me = ""
+  server let host = ""
+  client let query = ""
+
+  server fn launch(app)
+  server fn launchFirst(query)
+
+  client fn start(app) {
+    launch(app)
+    shell("close", "launcher")
+  }
+</script>
+
+<window title="Apps" width=400 height=480 onshow={() => { query = ""; focus("q") }}
+    onkey={(e) => { if (e.key == "Escape") shell("close", "launcher") }}>
+  <div class="top">
+    <input id="q" bind:value={query} placeholder="Search apps" label="Search apps" autofocus
+      onsubmit={() => { launchFirst(query); shell("close", "launcher") }}/>
+  </div>
+  <main>
+    {#each apps as a (a.id)}
+      {#if contains(lower(a.name), lower(query))}
+        <div class="app">
+          <Row label={a.name} onclick={() => start(a.id)}>
+            <Icon src={a.icon} name={a.name} size=36/>
+            <div class="names">
+              <b>{a.name}</b>
+              <span>{a.summary}</span>
+            </div>
+            {#if a.where}<i>{a.where}</i>{/if}
+          </Row>
+        </div>
+      {/if}
+    {/each}
+    {#if apps.length == 0}<Empty text="Nothing is installed yet."/>{/if}
+  </main>
+  <footer><img src="icon:screen" label="" class="s"/><span>{me}</span><img src="icon:server" label="" class="s"/><span>{host}</span></footer>
+</window>
+
+<style>
+  window { background: #211f25; border: 1px solid var(--line); border-radius: 12px; }
+  .top { padding: 12px 12px 6px; display: flex; }
+  .top input { flex: 1; }
+  main { flex: 1; overflow: auto; padding: 4px 8px; }
+  .app { height: 54px; }
+  .names { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+  .names span { color: var(--dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+  i { color: var(--dim); font-size: 12px; font-style: normal; }
+  footer { display: flex; gap: 6px; align-items: center; padding: 10px 14px; color: var(--dim); font-size: 12px; border-top: 1px solid var(--line); }
+  footer span { margin-right: 10px; }
+  .s { width: 14px; height: 14px; }
+</style>

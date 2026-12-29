@@ -1,0 +1,38 @@
+<script>
+  server let name = "Untitled"
+  server let status = ""
+  server let error = ""
+  client let draft = ""
+  client let naming = false
+
+  server fn save()
+  server fn saveAs(name)
+
+  client fn keys(e) {
+    if (e.ctrl && e.key == "s") save()
+  }
+</script>
+
+<window title={name} width=620 height=460 onkey={(e) => keys(e)}>
+  <header>
+    {#if naming}
+      <input bind:value={draft} autofocus label="File name" onsubmit={() => { saveAs(draft); naming = false }}/>
+      <button class="primary" onclick={() => { saveAs(draft); naming = false }}>Save</button>
+      <button onclick={() => naming = false}>Cancel</button>
+    {:else}
+      <b>{name}</b>
+      <span>{status}</span>
+      <button onclick={() => { draft = name; naming = true }}>Save as</button>
+    {/if}
+  </header>
+  {#if error}<div class="bad">{error}</div>{/if}
+  <textarea doc="text" autofocus label="Text"/>
+</window>
+
+<style>
+  header { display: flex; gap: 8px; padding: 8px 8px 8px 14px; align-items: center; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header span { flex: 1; color: var(--dim); font-size: 13px; }
+  header input { flex: 1; }
+  .bad { padding: 8px 14px; color: var(--bad); }
+  textarea { flex: 1; padding: 12px 16px; overflow: auto; font-size: 15px; line-height: 1.55; }
+</style>
