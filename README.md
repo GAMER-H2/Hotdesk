@@ -24,7 +24,7 @@ browser. You need Linux with Docker, 4 GB of free memory and 20 GB of disk space
 git clone https://github.com/GAMER-H2/hotdesk.git
 cd hotdesk
 ./setup                         # makes a password and shows it
-docker compose up -d --build    # compiles everything, which takes a while
+docker compose up -d --build    # compiles everything, in a few minutes
 ```
 
 | Page | What it is |

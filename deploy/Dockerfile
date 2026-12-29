@@ -4,12 +4,12 @@
 ARG BINARIES=build
 
 FROM archlinux:base-devel AS build
-RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon pixman libinput seatd mesa libdrm systemd-libs fuse3 \
+RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon pixman libinput seatd mesa libdrm systemd-libs fuse3 fontconfig \
  && pacman -Scc --noconfirm
 ENV CARGO_TARGET_DIR=/target CARGO_PROFILE_RELEASE_DEBUG=0
 ARG PORTHOLE=main DMFL=main
-RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --branch $PORTHOLE porthole \
- && cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --branch $DMFL dmfl-ui-host
+RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --branch $PORTHOLE porthole
+RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --branch $DMFL dmfl-ui-host
 COPY Cargo.toml Cargo.lock /src/
 COPY crates /src/crates
 COPY apps /src/apps
