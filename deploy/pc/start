@@ -7,6 +7,7 @@ nginx -e /dev/stderr
 [ -f /data/disk.qcow2 ] || qemu-img create -q -f qcow2 /data/disk.qcow2 "${DISK:-20G}"
 
 if [ -c /host/kvm ] && dd if=/host/kvm count=0 2>/dev/null; then
+  ln -sfn /host/kvm /dev/kvm # QEMU looks nowhere else.
   cpu="-accel kvm -cpu host"
 else
   echo "No KVM: everything runs many times slower than on a real PC. Turn on SVM or VT-x in the BIOS of the server." >&2
