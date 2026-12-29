@@ -6,6 +6,10 @@ use anyhow::Result;
 pub struct Config {
     pub data: PathBuf,
     pub run: PathBuf,
+    /// The key of this PC and the address of its server, which is all that has to last.
+    pub keys: PathBuf,
+    /// Started from a login screen, by the user themselves.
+    pub session: bool,
     pub server: String,
     pub name: String,
     pub token: Option<String>,
@@ -24,10 +28,9 @@ impl Config {
         let root = rustix::process::getuid().is_root();
         let data = PathBuf::from(env("data").unwrap_or("/var/lib/hotdesk-client".into()));
         let run = PathBuf::from(env("run").unwrap_or("/run/hotdesk".into()));
-        std::fs::create_dir_all(&data)?;
-        std::fs::create_dir_all(&run)?;
-        let saved = std::fs::read_to_string(data.join("server")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+        let keys = env("keys").map_or_else(|| data.clone(), PathBuf::from);
+        let saved = std::fs::read_to_string(keys.join("server")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
         let gb = |k: &str, or: u64| env(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(or) << 30;
         Ok(Self {
             server: env("server").or(saved).or(boot("server")).unwrap_or_default(),
@@ -37,17 +40,19 @@ impl Config {
             cache: gb("cache_gb", 20),
             fill: gb("fill_gb", 3),
             sync: env("sync_seconds").and_then(|v| v.parse().ok()).unwrap_or(10),
+            session: env("session").is_some(),
             data,
             run,
+            keys,
         })
     }
 
     pub fn save_server(&self, a: &str) -> Result<()> {
-        Ok(std::fs::write(self.data.join("server"), a)?)
+        Ok(std::fs::write(self.keys.join("server"), a)?)
     }
 
     /// Which server this PC belongs to.
     pub fn pin(&self) -> PathBuf {
-        self.data.join("server.id")
+        self.keys.join("server.id")
     }
 }

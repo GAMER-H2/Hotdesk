@@ -65,7 +65,7 @@ pub fn folder(store: &Store, dir: &Path, say: Say) -> Result<Release> {
         None => None,
     };
     let icon = f.icon.map(|i| anyhow::Ok(store.put(&fs::read(dir.join(i))?, true)?.0)).transpose()?;
-    let permissions = Permissions { network: has("network"), gpu: has("gpu"), documents: has("documents"), devices: has("devices"), x11: has("x11") };
+    let permissions = Permissions { network: has("network"), gpu: has("gpu"), documents: has("documents"), devices: has("devices"), x11: has("x11"), audio: has("audio") };
     Ok(Release { app: f.id, name: f.name, summary: f.summary, version: f.version, arch: std::env::consts::ARCH.into(), icon, manifest, runtime, command: f.command, env: f.env.into_iter().collect(), permissions, size })
 }
 
@@ -162,7 +162,7 @@ pub fn flathub(store: &Store, work: &Path, id: &str, say: Say) -> Result<Release
         runtime: Some(h),
         command: vec![command],
         env,
-        permissions: Permissions { network: has("shared", &["network"]), gpu: has("devices", &["dri", "all"]), documents, devices: has("devices", &["all", "input"]), x11: has("sockets", &["x11", "fallback-x11"]) && !has("sockets", &["wayland"]) },
+        permissions: Permissions { network: has("shared", &["network"]), gpu: has("devices", &["dri", "all"]), documents, devices: has("devices", &["all", "input"]), x11: has("sockets", &["x11", "fallback-x11"]) && !has("sockets", &["wayland"]), audio: has("sockets", &["pulseaudio"]) },
         size,
     })
 }

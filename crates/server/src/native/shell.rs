@@ -6,7 +6,7 @@ use dmfl_sdk::{Cx, Logic, scene::Value};
 use lift::{Action, ClientId, Content, DeskState, NoticeId, Shell, WindowState};
 
 use super::Ask;
-use crate::desk::{self, Prompt};
+use crate::{desk::{self, Prompt}, pcs::{Known, PcAsk}};
 
 /// The desk as it is now, for every shell app.
 pub struct ShellState {
@@ -14,6 +14,8 @@ pub struct ShellState {
     pub prompts: Vec<Prompt>,
     /// Apps that run somewhere: which and where.
     pub runs: Vec<(String, ClientId)>,
+    /// What each PC that is here has.
+    pub pcs: Vec<Known>,
     pub server: String,
     pub time: chrono::DateTime<chrono::Local>,
 }
@@ -33,6 +35,7 @@ fn icon(d: &DeskState, app: &str) -> Value {
         "files" => "icon:folder".into(),
         "notes" => "icon:notes".into(),
         "terminal" => "icon:terminal".into(),
+        "settings" => "icon:settings".into(),
         _ => d.apps.iter().find(|a| a.id == app).and_then(|a| a.icon).map(|h| h.hex()).into(),
     }
 }
@@ -77,6 +80,9 @@ impl App {
             Value::map([("id", Value::from(x.id)), ("name", x.name.as_str().into()), ("here", (x.id == me.space).into()), ("people", Value::list(initials)), ("label", label.into())])
         };
         cx.set("spaces", Value::list(d.spaces.iter().map(space)));
+        let sound = s.pcs.iter().find(|p| p.client == self.me).and_then(|p| p.pc.sound.as_ref());
+        cx.set("volume", sound.map_or(Value::Null, |x| Value::from(x.volume as u64)));
+        cx.set("muted", sound.is_some_and(|x| x.muted));
         cx.set("clock", s.time.format("%H:%M").to_string());
         cx.set("date", s.time.format("%a %-d %b").to_string());
     }
@@ -90,6 +96,7 @@ impl App {
         cx.set("apps", Value::list(d.apps.iter().map(row)));
         cx.set("me", name(d, self.me));
         cx.set("host", s.server.as_str());
+        cx.set("leaves", s.pcs.iter().any(|p| p.client == self.me && p.pc.leaves));
     }
 
     fn notices(&self, cx: &mut Cx, s: &ShellState) {
@@ -101,6 +108,7 @@ impl App {
             Value::map([("id", Value::from(p.id)), ("title", title.into()), ("text", p.text.as_str().into()), ("yes", yes.into()), ("no", no.into())])
         };
         cx.set("prompts", Value::list(s.prompts.iter().filter(|p| p.client == self.me).map(ask)));
+        cx.set("trial", s.pcs.iter().any(|p| p.client == self.me && p.trial.is_some()));
         let row = |n: &lift::Notice| Value::map([("id", Value::from(n.id)), ("title", n.title.as_str().into()), ("text", n.text.as_str().into())]);
         cx.set("notices", Value::list(s.desk.notices.iter().rev().take(5).map(row)));
     }
@@ -134,6 +142,9 @@ impl Logic for App {
                 Some(desk::Ask::Elsewhere { .. }) => cx.ask(Ask::Elsewhere { by: viewer, prompt: id, move_it: args[1].truthy() }),
                 None => {}
             },
+            "keep" => cx.ask(Ask::Pc(self.me, PcAsk::Keep(args[0].truthy()))),
+            "leave" => cx.ask(Ask::Pc(self.me, PcAsk::Leave)),
+            "mute" => cx.ask(Ask::Pc(self.me, PcAsk::Sound(lift::SoundChange::Mute(args[0].truthy())))),
             "dismiss" => act(Action::Dismiss { notice: id }),
             "clear" => {
                 let all: Vec<NoticeId> = s.desk.notices.iter().map(|n| n.id).collect();

@@ -209,6 +209,11 @@ impl Pc {
         self.extra = Some(Killed(c.spawn().expect("starting the recovery tools")));
     }
 
+    /// Whether the client has ended by itself.
+    pub fn ended(&mut self) -> bool {
+        self.client.as_mut().unwrap().0.try_wait().unwrap().is_some_and(|s| s.success())
+    }
+
     /// As if the PC lost power. Its files stay.
     pub fn crash(&mut self) {
         let mut c = self.client.take().unwrap();

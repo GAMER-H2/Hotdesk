@@ -33,6 +33,8 @@ pub struct Places<'a> {
     pub run: &'a Path,
     /// A document to open, relative to the shared home folder.
     pub file: Option<&'a str>,
+    /// Where sounds go, if the app may make any.
+    pub pulse: Option<&'a Path>,
     /// The user that apps run as, if this program is root.
     pub user: Option<u32>,
 }
@@ -131,6 +133,15 @@ pub async fn start(p: Places<'_>, procs: &Procs) -> Result<Child> {
     if let Some(n) = p.x11 {
         arg!("--ro-bind", format!("/tmp/.X11-unix/X{n}"), format!("/tmp/.X11-unix/X{n}"));
         env.push(("DISPLAY".into(), format!(":{n}")));
+    }
+    if let Some(s) = p.pulse {
+        // The two can't see each other's shared memory.
+        let conf = p.run.join("pulse.conf");
+        fs::write(&conf, "enable-shm=no\nautospawn=no\n")?;
+        let dir = format!("/run/user/{uid}/pulse");
+        arg!("--ro-bind", path(s), format!("{dir}/native"), "--ro-bind", path(&conf), format!("{dir}/client.conf"));
+        env.push(("PULSE_SERVER".into(), format!("unix:{dir}/native")));
+        env.push(("PULSE_CLIENTCONFIG".into(), format!("{dir}/client.conf")));
     }
     env.extend(r.env.iter().cloned());
     arg!("--clearenv");

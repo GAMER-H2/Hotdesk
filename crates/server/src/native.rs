@@ -2,6 +2,7 @@
 
 mod files;
 mod notes;
+mod settings;
 mod shell;
 mod terminal;
 
@@ -22,11 +23,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub use shell::ShellState;
 
-use crate::home::Home;
+use crate::{home::Home, pcs::PcAsk};
 
 /// What an app can ask of the server.
 pub enum Ask {
     Act(ClientId, Action),
+    Pc(ClientId, PcAsk),
     /// Answers an offer to move an app here, or to start it with a profile of its own.
     Elsewhere { by: ClientId, prompt: u64, move_it: bool },
     /// What to open again after a restart.
@@ -44,6 +46,8 @@ pub struct Sys {
     pub home: Arc<Home>,
     pub post: Post,
     pub file: Option<String>,
+    /// Which app this is, among those that run.
+    pub id: InstanceId,
 }
 
 type Make = fn(Sys) -> Box<dyn Logic>;
@@ -58,6 +62,7 @@ struct Kind {
 const KINDS: &[Kind] = &[
     Kind { id: "files", summary: "The files of this desktop", source: include_str!("../../../apps/files.dmfl"), make: files::make },
     Kind { id: "notes", summary: "Write together", source: include_str!("../../../apps/notes.dmfl"), make: notes::make },
+    Kind { id: "settings", summary: "Display and sound", source: include_str!("../../../apps/settings.dmfl"), make: settings::make },
     Kind { id: "terminal", summary: "A shell on the server", source: include_str!("../../../apps/terminal.dmfl"), make: terminal::make },
 ];
 
@@ -167,14 +172,14 @@ impl Natives {
     /// Starts an app. `post` delivers what it hears from its own threads.
     pub fn start(&self, id: InstanceId, app: &str, file: Option<String>, post: Post) -> Result<After> {
         let k = KINDS.iter().find(|k| k.id == app).context("no such app")?;
-        self.put(id, app, k.make, Sys { home: self.home.clone(), post, file })
+        self.put(id, app, k.make, Sys { home: self.home.clone(), post, file, id })
     }
 
     /// Starts the taskbar and its like for a client.
     pub fn start_shell(&self, client: ClientId, post: Post) -> Result<()> {
         for (s, (name, _)) in Shell::ALL.into_iter().zip(SHELL) {
             if self.get(s.instance(client)).is_none() {
-                self.put(s.instance(client), name, |_| shell::make(s, client), Sys { home: self.home.clone(), post: post.clone(), file: None })?;
+                self.put(s.instance(client), name, |_| shell::make(s, client), Sys { home: self.home.clone(), post: post.clone(), file: None, id: s.instance(client) })?;
             }
         }
         Ok(())

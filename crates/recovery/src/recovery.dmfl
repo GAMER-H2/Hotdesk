@@ -13,6 +13,7 @@
   server let wifi = []
   server let vpns = []
   server let log = []
+  server let leaves = false
   client let tab = "server"
   client let draft = ""
   client let editing = false
@@ -29,6 +30,7 @@
   server fn vpn(name, on, secret)
   server fn readLog()
   server fn power(what)
+  server fn leave()
 
   client fn pick(name) {
     tab = name
@@ -141,11 +143,11 @@
       {/if}
       {#if tab == "power"}
         <div class="page">
-          <span class="dim">Apps on this PC are paused, not closed. Turning it off closes them, and anything they had not saved is lost.</span>
+          <span class="dim">Apps on this PC are paused, not closed. Logging out or turning it off closes them, and their last seconds before the server went away are lost.</span>
           {#if sure == ""}
-            <div class="line"><button onclick={() => sure = "restart"}>Restart</button><button onclick={() => sure = "shut down"}>Shut down</button></div>
+            <div class="line">{#if leaves}<button onclick={() => sure = "log out"}>Log out</button>{/if}<button onclick={() => sure = "restart"}>Restart</button><button onclick={() => sure = "shut down"}>Shut down</button></div>
           {:else}
-            <div class="line"><button class="primary" onclick={() => power(sure)}>Yes, {sure}</button><button onclick={() => sure = ""}>Cancel</button></div>
+            <div class="line"><button class="primary" onclick={() => { if (sure == "log out") leave() else power(sure) }}>Yes, {sure}</button><button onclick={() => sure = ""}>Cancel</button></div>
           {/if}
         </div>
       {/if}

@@ -34,6 +34,7 @@ pub struct Ctx {
     pub store: Store,
     pub files: Option<PathBuf>,
     pub user: Option<u32>,
+    pub pulse: Option<PathBuf>,
     /// Releases larger than this are not completed in the background.
     pub fill: u64,
     pub limit: u64,
@@ -60,6 +61,8 @@ pub enum Tell {
 
 pub enum Order {
     Stop,
+    /// The same, without time for questions.
+    Quit,
     /// The lease is gone, so nothing it does from now on counts.
     Lost,
 }
@@ -162,7 +165,7 @@ async fn mounted(ctx: &Arc<Ctx>, h: Hash) -> Result<(PathBuf, Arc<Mount>, Arc<Ma
 async fn whole(ctx: &Arc<Ctx>, server: DeviceId, s: &StartApp, procs: &Arc<Procs>, lease: &Mutex<Option<LeaseId>>, mut orders: UnboundedReceiver<Order>) -> Result<()> {
     let begun = Instant::now();
     let signed: lift::Signed = postcard::from_bytes(&blob(ctx, s.release).await.context("getting the release")?)?;
-    let release: Release = postcard::from_bytes(signed.open(server)?)?;
+    let release = Release::decode(signed.open(server)?)?;
     let (app, app_mount, app_files) = mounted(ctx, release.manifest).await?;
     let runtime = match release.runtime {
         Some(r) => Some(mounted(ctx, r).await?),
@@ -210,6 +213,7 @@ async fn whole(ctx: &Arc<Ctx>, server: DeviceId, s: &StartApp, procs: &Arc<Procs
             x11,
             run: &dir,
             file: s.file.as_deref(),
+            pulse: ctx.pulse.as_deref().filter(|_| release.permissions.audio),
             user: ctx.user,
         };
         let child = sandbox::start(p, procs).await?;
@@ -283,6 +287,10 @@ async fn watch(ctx: &Arc<Ctx>, s: &StartApp, mut child: tokio::process::Child, s
                     stopping = Some((Instant::now(), 0));
                 }
                 Some(Order::Stop) => {}
+                Some(Order::Quit) => {
+                    procs.ask();
+                    stopping = Some((Instant::now(), 2));
+                }
                 Some(Order::Lost) | None => {
                     procs.kill();
                     child.wait().await?;
@@ -294,14 +302,14 @@ async fn watch(ctx: &Arc<Ctx>, s: &StartApp, mut child: tokio::process::Child, s
                 let (at, step) = stopping.as_mut().unwrap();
                 match (at.elapsed().as_secs(), *step) {
                     (20.., 0) => { procs.ask(); *step = 1; }
-                    (28.., 1) => { procs.kill(); *step = 2; }
+                    (28.., 1) | (4.., 2) => { procs.kill(); *step = 3; }
                     _ => {}
                 }
             }
             _ = tick.tick() => {
                 if ctx.link.conn().is_some() {
                     // The server may have gone away, so orders are heard meanwhile.
-                    let mut asked = false;
+                    let (mut asked, mut quit) = (false, false);
                     let r = {
                         let mut save = std::pin::pin!(state.save(ctx, Some(procs), false));
                         loop {
@@ -309,11 +317,16 @@ async fn watch(ctx: &Arc<Ctx>, s: &StartApp, mut child: tokio::process::Child, s
                                 r = &mut save => break Some(r),
                                 o = orders.recv() => match o {
                                     Some(Order::Stop) => asked = true,
+                                    Some(Order::Quit) => quit = true,
                                     Some(Order::Lost) | None => break None,
                                 }
                             }
                         }
                     };
+                    if quit {
+                        procs.ask();
+                        stopping = Some((Instant::now(), 2));
+                    }
                     if asked && stopping.is_none() {
                         let _ = ctx.tell.send(Tell::CloseWindows { run: s.run });
                         stopping = Some((Instant::now(), 0));

@@ -1,0 +1,95 @@
+#!/bin/bash
+# Hotdesk as a session of the login screen. Runs as whoever logged in.
+#
+# Everything it needs while it runs is kept in memory and removed at the end. Only the key of this PC and the address of
+# the server stay, in ~/.config/hotdesk.
+#
+# Always ends with 0. SDDM takes 1 for a wrong password, and doesn't show its login screen again.
+here=/usr/lib/hotdesk
+me=$(id -u)
+: "${XDG_RUNTIME_DIR:=/run/user/$me}"
+run=$XDG_RUNTIME_DIR/hotdesk
+data=/dev/shm/hotdesk-$me
+umask 077
+mkdir -p "$run"
+exec 9> "$run/lock"
+refuse() {
+  echo "$1" | tee "/tmp/hotdesk-$me.log"
+  exit 0
+}
+flock -n 9 || refuse "Hotdesk is running already"
+
+# Unmounts first: the user's files on the server are in there too, and must not be taken for something to remove.
+clean() {
+  local m
+  while read -r _ m _; do
+    case $m in "$run"/*) fusermount3 -uz "$m" ;; esac
+  done < /proc/mounts
+  rm -rf --one-file-system "$data"
+  grep -q " $run/" /proc/mounts || rm -rf --one-file-system "$run"
+}
+
+if [ -e "$data" ] && { [ -L "$data" ] || [ ! -O "$data" ]; }; then
+  refuse "$data belongs to someone else"
+fi
+mkdir -p "$data"
+
+# The keyboard as it is set in Plasma, or else for the whole PC.
+kde=${XDG_CONFIG_HOME:-$HOME/.config}/kxkbrc
+of() { sed -n "s/^$1=//p" "$kde" 2> /dev/null | head -n 1; }
+system() { localectl status 2> /dev/null | sed -n "s/^ *X11 $1: //p"; }
+if [ "$(of Use)" = true ] && [ -n "$(of LayoutList)" ]; then
+  XKB_DEFAULT_LAYOUT=$(of LayoutList) XKB_DEFAULT_VARIANT=$(of VariantList) XKB_DEFAULT_OPTIONS=$(of Options) XKB_DEFAULT_MODEL=$(of Model)
+else
+  XKB_DEFAULT_LAYOUT=$(system Layout) XKB_DEFAULT_VARIANT=$(system Variant) XKB_DEFAULT_OPTIONS=$(system Options) XKB_DEFAULT_MODEL=$(system Model)
+fi
+export XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS XKB_DEFAULT_MODEL
+
+# A quarter of the memory for programs. Reading ahead makes no sense when they are gone at the end.
+memory=$(awk '/^MemTotal/ { print int($2 / 4194304) }' /proc/meminfo)
+export HOTDESK_CACHE_GB=$((memory > 1 ? memory : 1)) HOTDESK_FILL_GB=0
+export HOTDESK_SESSION=1 HOTDESK_RUN=$run HOTDESK_DATA=$data HOTDESK_KEYS=${XDG_CONFIG_HOME:-$HOME/.config}/hotdesk
+export HOTDESK_LOG_FILE=$run/log HOTDESK_UI_HOST=$here/ui-host PORTHOLE_SOCKET=$run/porthole.sock
+export XDG_CACHE_HOME=$run/cache XDG_CURRENT_DESKTOP=Hotdesk XDG_SESSION_TYPE=wayland NO_COLOR=1
+# These would make it a window on another desktop.
+unset DISPLAY WAYLAND_DISPLAY
+exec > "$run/log" 2>&1 < /dev/null
+
+# With a control group of its own, apps can be paused as a whole.
+unit=hotdesk-$$.scope
+client() {
+  if systemctl --user show-environment > /dev/null 2>&1; then
+    systemd-run --user --scope --quiet --collect --unit="$unit" --property=Delegate=yes hotdesk-client run
+  else
+    hotdesk-client run
+  fi
+}
+
+"$here/porthole" --drm &
+screen=$!
+(trap '' TERM HUP; until client; do sleep 1; done) 9>&- &
+desk=$!
+(while :; do "$here/hotdesk-recovery"; sleep 1; done) 9>&- &
+tools=$!
+
+# Until someone logs out, the screen fails, or the PC is turned off.
+failed=1
+trap 'failed=' TERM HUP INT
+wait -n -p first $screen $desk
+[ "$first" = "$desk" ] && failed=
+trap '' TERM HUP INT
+
+# Apps get a moment to close and hand over their data, unless they just have.
+hotdesk-client leave
+for _ in $(seq 250); do
+  kill -0 $desk 2> /dev/null || break
+  sleep 0.1
+done
+kill $tools $screen 2> /dev/null
+systemctl --user kill --signal=KILL "$unit" 2> /dev/null
+pkill -KILL -P $tools 2> /dev/null
+wait
+# A failure leaves its log behind, in memory, until the PC is turned off.
+[ -z "$failed" ] || cp --remove-destination "$run/log" "/tmp/hotdesk-$me.log"
+clean
+exit 0

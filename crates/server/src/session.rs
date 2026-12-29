@@ -24,6 +24,7 @@ use crate::{
     desk::{Desk, Effect},
     home::Home,
     native::{After, Ask, Natives, Resized, ShellState, poster},
+    pcs::Known,
     state::{Leftover, States, load, store},
 };
 
@@ -33,6 +34,9 @@ pub struct Device {
     pub name: String,
     pub approved: bool,
     pub seen: i64,
+    /// How its monitors are to be used.
+    #[serde(default)]
+    pub display: Display,
 }
 
 pub struct Server {
@@ -43,6 +47,8 @@ pub struct Server {
     pub desk: Mutex<Desk>,
     links: Mutex<HashMap<ClientId, (Connection, UnboundedSender<ToClient>)>>,
     pub devices: Mutex<BTreeMap<String, Device>>,
+    /// Those that are here and have told what they have.
+    pub pcs: Mutex<BTreeMap<ClientId, Known>>,
     pub natives: Natives,
     pub home: Arc<Home>,
     pub store: Store,
@@ -52,7 +58,7 @@ pub struct Server {
     pub jobs: Mutex<BTreeMap<String, String>>,
     /// The desk differs from what is on disk.
     unsaved: tokio::sync::Notify,
-    weak: std::sync::Weak<Server>,
+    pub weak: std::sync::Weak<Server>,
 }
 
 impl Server {
@@ -74,6 +80,7 @@ impl Server {
             desk: Mutex::new(desk),
             links: Mutex::default(),
             devices: Mutex::new(devices),
+            pcs: Mutex::default(),
             natives,
             home,
             store: store_,
@@ -194,7 +201,7 @@ impl Server {
         });
     }
 
-    fn send(&self, to: ClientId, m: ToClient) {
+    pub fn send(&self, to: ClientId, m: ToClient) {
         if let Some((_, tx)) = self.links.lock().unwrap().get(&to) {
             let _ = tx.send(m);
         }
@@ -239,6 +246,7 @@ impl Server {
         for ask in a.asks {
             match ask {
                 Ask::Act(by, a) => self.act(by, 0, a),
+                Ask::Pc(c, a) => self.ask_pc(c, a),
                 Ask::Elsewhere { by, prompt, move_it } => self.change(by, 0, |d| d.answer_elsewhere(by, prompt, move_it)),
                 Ask::Remember(file) => {
                     let mut d = self.desk.lock().unwrap();
@@ -266,10 +274,11 @@ impl Server {
     }
 
     pub fn refresh_shells(&self) {
+        let pcs = self.pcs.lock().unwrap().values().cloned().collect();
         let s = {
             let d = self.desk.lock().unwrap();
             let runs = d.runs.values().map(|r| (r.app.clone(), r.client)).collect();
-            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, server: self.name.clone(), time: chrono::Local::now() })
+            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, pcs, server: self.name.clone(), time: chrono::Local::now() })
         };
         for c in s.desk.clients.iter().filter(|c| c.online) {
             for w in Shell::ALL {
@@ -279,11 +288,18 @@ impl Server {
                 }
             }
         }
+        for w in s.desk.windows.iter().filter(|w| w.app == "settings") {
+            if let Content::Native(i) = w.content
+                && let Some(r) = self.natives.get(i)
+            {
+                r.event(Box::new(s.clone()));
+            }
+        }
     }
 
     // ---- Devices ------------------------------------------------------------------------------------------------------
 
-    fn save_devices(&self, d: &BTreeMap<String, Device>) {
+    pub fn save_devices(&self, d: &BTreeMap<String, Device>) {
         if let Err(e) = store(&self.data.join("devices.json"), d) {
             tracing::error!("the list of devices can't be saved: {e:#}");
         }
@@ -391,6 +407,8 @@ impl Server {
             // Also if there are none: the client keeps its apps paused until it knows.
             let _ = out.send(ToClient::LostRuns { runs: lost.clone() });
             let old = self.links.lock().unwrap().insert(me, (conn.clone(), out.clone()));
+            // It tells again what it has.
+            self.pcs.lock().unwrap().remove(&me);
             if let Some((c, _)) = old {
                 c.close(3u32.into(), b"replaced");
             }
@@ -419,6 +437,7 @@ impl Server {
             match tokio::time::timeout(Duration::from_secs(8), wire::recv(&mut rx)).await {
                 Ok(Ok(ToServer::Ping { seq })) => drop(out.send(ToClient::Pong { seq })),
                 Ok(Ok(ToServer::Do { op, action })) => self.act(me, op, action),
+                Ok(Ok(ToServer::Pc(p))) => self.told(me, &h.name, *p),
                 Ok(Ok(ToServer::Hello(_))) => break "greeted twice".into(),
                 Ok(Err(e)) => break format!("{e:#}"),
                 Err(_) => break "went silent".into(),
@@ -433,6 +452,7 @@ impl Server {
             let mine = l.get(&me).is_some_and(|x| x.0.stable_id() == conn.stable_id());
             if mine {
                 l.remove(&me);
+                self.pcs.lock().unwrap().remove(&me);
             }
             mine
         };

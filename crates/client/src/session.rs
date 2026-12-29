@@ -18,6 +18,7 @@ use crate::{
     porthole::News,
     run::{self, Ctx, Order, Run, Tell},
     sandbox::Why,
+    sound::{self, Speaker},
 };
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -32,6 +33,13 @@ pub struct Status {
     pub apps: Vec<String>,
     /// Chunks from the server, chunks found on this PC, and reads that waited.
     pub chunks: [usize; 3],
+}
+
+/// From the control socket.
+pub enum Ask {
+    Status(oneshot::Sender<Status>),
+    /// End the session. `now` doesn't wait for dialogues or for a server that is gone.
+    Leave { now: bool },
 }
 
 pub struct Session {
@@ -55,6 +63,19 @@ pub struct Session {
     listening: HashMap<RunId, String>,
     /// Windows of this PC, by Porthole's number.
     locals: HashMap<u64, RunId>,
+    /// What the server knows about this PC, if it wants to know.
+    pc: Pc,
+    tells: bool,
+    display: Option<p::Display>,
+    speaker: Option<Speaker>,
+    leaving: bool,
+}
+
+async fn heard(s: &mut Option<Speaker>) -> Option<Option<Sound>> {
+    match s {
+        Some(s) => s.news.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn rect(r: Rect) -> p::Rect {
@@ -105,7 +126,7 @@ fn predict(d: &mut DeskState, me: ClientId, a: &Action) {
 }
 
 impl Session {
-    pub fn new(ctx: Arc<Ctx>, name: String, pin: std::path::PathBuf) -> Self {
+    pub fn new(ctx: Arc<Ctx>, name: String, pin: std::path::PathBuf, speaker: Option<Speaker>, leaves: bool) -> Self {
         Self {
             ctx,
             name,
@@ -125,11 +146,16 @@ impl Session {
             runs: HashMap::new(),
             listening: HashMap::new(),
             locals: HashMap::new(),
+            pc: Pc { leaves, ..Pc::default() },
+            tells: false,
+            display: None,
+            speaker,
+            leaving: false,
         }
     }
 
-    pub async fn run(mut self, mut link: UnboundedReceiver<Event>, mut port: UnboundedReceiver<News>, mut tell: UnboundedReceiver<Tell>, mut asks: UnboundedReceiver<oneshot::Sender<Status>>) {
-        loop {
+    pub async fn run(mut self, mut link: UnboundedReceiver<Event>, mut port: UnboundedReceiver<News>, mut tell: UnboundedReceiver<Tell>, mut asks: UnboundedReceiver<Ask>) {
+        while !(self.leaving && self.runs.is_empty()) {
             tokio::select! {
                 // What the user does goes first.
                 biased;
@@ -139,8 +165,36 @@ impl Session {
                     None => return,
                 },
                 Some(t) = tell.recv() => self.tell(t),
-                Some(a) = asks.recv() => drop(a.send(self.status())),
+                Some(s) = heard(&mut self.speaker) => {
+                    self.pc.sound = s;
+                    self.report();
+                }
+                Some(a) = asks.recv() => match a {
+                    Ask::Status(to) => drop(to.send(self.status())),
+                    Ask::Leave { now } => self.leave(now),
+                },
             }
+        }
+    }
+
+    /// Ends once no app runs here any more, because then their data is on the server.
+    fn leave(&mut self, now: bool) {
+        tracing::info!("logging out, with {} apps open", self.runs.len());
+        self.leaving = true;
+        for r in self.runs.values() {
+            let _ = r.order.send(if now { Order::Quit } else { Order::Stop });
+        }
+        if now && self.trouble.is_some() {
+            // The server can't take their data. Whoever asked for this was told.
+            self.runs.values().for_each(|r| r.procs.kill());
+            self.runs.clear();
+        }
+    }
+
+    /// Tells the server what this PC has.
+    fn report(&self) {
+        if self.tells {
+            self.ctx.link.send(ToServer::Pc(Box::new(self.pc.clone())));
         }
     }
 
@@ -181,6 +235,7 @@ impl Session {
             Event::Live(w) => {
                 tracing::info!("connected to {}", w.server);
                 self.server_id = std::fs::read_to_string(&self.pin).ok().and_then(|s| DeviceId::parse(&s));
+                self.tells = w.features.iter().any(|f| f == "pc");
                 (self.me, self.desk) = (w.you, w.desk);
                 self.mine.clear();
                 let first = !std::mem::replace(&mut self.was_live, true);
@@ -196,6 +251,7 @@ impl Session {
                     self.act(Action::Closed { window });
                 }
                 self.show();
+                self.report();
                 self.port(p::FromSession::Stalled(false));
                 self.port(p::FromSession::Freeze(None));
                 // The next message says which apps may go on, and until then all of them stay paused.
@@ -242,6 +298,9 @@ impl Session {
                 let Some(server) = self.server_id else { return };
                 tracing::info!("starting {}", s.app);
                 let id = s.run;
+                if self.leaving {
+                    return self.act(Action::Ended { run: id, error: None });
+                }
                 self.runs.insert(id, run::start(self.ctx.clone(), server, s));
                 self.presence();
             }
@@ -265,6 +324,13 @@ impl Session {
                     self.port(p::FromSession::CloseLocal { local });
                 }
             }
+            ToClient::Display(d) => {
+                let d = p::Display { monitor: d.monitor, mode: d.mode.map(|m| p::Mode { w: m.w, h: m.h, rate: m.rate }), scale: d.scale };
+                self.display = Some(d.clone());
+                self.port(p::FromSession::Display(d));
+            }
+            ToClient::Sound(c) => self.sound(sound::Do::Set(c)),
+            ToClient::Leave => self.leave(false),
             // It is among the notices.
             ToClient::AskMove { .. } => {}
             ToClient::Welcome(_) | ToClient::Pending { .. } | ToClient::Refused { .. } | ToClient::Pong { .. } => {}
@@ -328,6 +394,9 @@ impl Session {
         match n {
             News::Up(tx) => {
                 self.port = Some(tx);
+                if let Some(d) = self.display.clone() {
+                    self.port(p::FromSession::Display(d));
+                }
                 (self.sent, self.seen) = (None, 0);
                 match &self.trouble {
                     Some(t) => self.port(p::FromSession::Freeze(Some(t.clone()))),
@@ -409,6 +478,23 @@ impl Session {
                 }
             }
             p::Event::Frozen => {}
+            p::Event::Monitors { all, look } => {
+                let mode = |m: &p::Mode| Mode { w: m.w, h: m.h, rate: m.rate };
+                self.pc.monitors = all.iter().map(|m| Monitor { id: m.id.clone(), name: m.name.clone(), modes: m.modes.iter().map(mode).collect() }).collect();
+                self.pc.look = Some(Look { monitor: look.monitor, mode: mode(&look.mode), scale: look.scale });
+                self.report();
+            }
+            p::Event::Volume(v) => self.sound(match v {
+                p::Volume::Up => sound::Do::Step(5),
+                p::Volume::Down => sound::Do::Step(-5),
+                p::Volume::Mute => sound::Do::Toggle,
+            }),
+        }
+    }
+
+    fn sound(&self, d: sound::Do) {
+        if let Some(s) = &self.speaker {
+            let _ = s.orders.send(d);
         }
     }
 

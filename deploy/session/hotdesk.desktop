@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Hotdesk
+Comment=Your desktop on the server
+Exec=/usr/lib/hotdesk/session
+Type=Application
+DesktopNames=Hotdesk

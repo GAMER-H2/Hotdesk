@@ -4,6 +4,8 @@
   server let windows = []
   server let starting = []
   server let spaces = []
+  server let volume = null
+  server let muted = false
   server let clock = ""
   server let date = ""
   client let renaming = null
@@ -12,6 +14,8 @@
   server fn activate(window)
   server fn close(window)
   server fn enter(space)
+  server fn mute(on)
+  server fn launch(app)
   server fn addSpace()
   server fn removeSpace(space)
   server fn renameSpace(space, name)
@@ -49,6 +53,11 @@
     {/each}
     <button class="quiet add" label="New space" onclick={() => addSpace()}><img src="icon:plus" label="" class="s"/></button>
   </div>
+  {#if volume != null}
+    <button class="quiet sound" class:off={muted} label={muted ? "Sound is off" : `Volume ${volume}%`} onclick={() => mute(!muted)} oncontext={() => launch("settings")}>
+      <img src={muted ? "icon:mute" : "icon:sound"} label="" class="v"/><span>{muted ? "Off" : `${volume}%`}</span>
+    </button>
+  {/if}
   <div class="clock"><b>{clock}</b><span>{date}</span></div>
 </window>
 
@@ -70,6 +79,9 @@
   .who { display: flex; align-items: center; justify-content: center; width: 17px; height: 17px; border-radius: 9px; font-size: 10px; background: #6f6480; color: white; }
   .add { width: 28px; height: 28px; padding: 0; color: var(--dim); }
   .rename { width: 110px; height: 28px; font-size: 13px; }
+  .sound { height: 30px; padding: 0 8px; gap: 5px; font-size: 12px; }
+  .sound.off { color: var(--dim); }
+  .v { width: 17px; height: 17px; }
   .clock { display: flex; flex-direction: column; align-items: flex-end; padding: 0 6px; font-size: 12px; line-height: 1.25; }
   .clock span { color: var(--dim); font-size: 11px; }
 </style>

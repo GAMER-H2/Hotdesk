@@ -16,6 +16,7 @@
   form:not([hidden]) { display: flex; gap: 8px; margin: 12px 0; } form input { flex: 1; min-width: 0; }
   #said { position: sticky; top: 0; padding: 8px 12px; border-radius: 7px; background: light-dark(#f3e3cf, #43301a); margin-top: 12px; }
   #said:empty { display: none; }
+  summary { cursor: pointer; padding: 10px 0; border-top: 1px solid var(--line); } pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; padding: 10px 12px; border-radius: 7px; background: light-dark(#f0ebe6, #29252e); }
 </style>
 <h1 id="name">Hotdesk</h1>
 <p class="dim" id="sum"></p>
@@ -24,6 +25,11 @@
 <main id="all" hidden>
 <h2>PCs</h2>
 <div id="devices"></div>
+<details><summary>Add a PC</summary>
+<p>On a PC with CachyOS or Arch Linux, run this. It shows a code, and the PC then appears here.</p>
+<pre id="line"></pre>
+<p class="dim">It adds Hotdesk to the sessions of the login screen. The server needs <code>LISTEN=0.0.0.0</code> in its <code>.env</code>.</p>
+</details>
 <h2>Apps</h2>
 <form id="import"><input name="what" aria-label="App on Flathub, or a folder on the server" placeholder="org.mozilla.firefox" required><button class="main">Install</button></form>
 <div id="apps"></div>
@@ -50,6 +56,7 @@ function row(title, text, ...buttons) {
   r.append(d, ...buttons);
   return r;
 }
+$("line").textContent = `curl -fsSL https://raw.githubusercontent.com/GAMER-H2/hotdesk/main/install | sh -s ${location.hostname}`;
 let last = "";
 async function load() {
   let s;
@@ -69,7 +76,6 @@ async function load() {
     `${d.code}. ${d.online ? "Online" : d.approved ? "Last seen " + when(d.seen) : "Wants to join. Check that it shows this code"}.`,
     ...d.approved ? [] : [button("Let it in", { do: "approve", code: d.code }, null, true)],
     button(d.approved ? "Remove" : "Refuse", { do: "revoke", id: d.id }, d.approved && `Lock ${d.name} out? Changes it hasn't sent yet are lost.`))));
-  if (!s.devices.length) $("devices").append(el("p", "None yet. Start a client with this server's address.", { className: "dim" }));
   $("apps").replaceChildren(...Object.entries(s.jobs).map(([k, v]) => row(k, v + "…")), ...s.apps.map(a => row(a.name, `${a.id} ${a.version}, ${size(a.size)}`,
     button("Update", { do: "import", what: a.id }), ...a.older ? [button("Roll back", { do: "rollback", app: a.id })] : [],
     button("Remove", { do: "remove", app: a.id }, `Remove ${a.name}? Its data is kept.`))));

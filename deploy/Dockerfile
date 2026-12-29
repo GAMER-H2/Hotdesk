@@ -8,8 +8,8 @@ RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon p
  && pacman -Scc --noconfirm
 ENV CARGO_TARGET_DIR=/target CARGO_PROFILE_RELEASE_DEBUG=0
 # Exact versions, so an update of them is never missed because of Docker's cache.
-ARG PORTHOLE=b72ecd605287b9995647f752f666408d4540c8bc
-ARG DMFL=d5b7f0af381d509a03c78da44300e14e2b6fb760
+ARG PORTHOLE=34d0f4fbe9358747a066351aae11ac668661d6ab
+ARG DMFL=8caf75e8433fa17e38cfc624f4dd5f52411dd376
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --rev $PORTHOLE porthole
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --rev $DMFL dmfl-ui-host
 COPY Cargo.toml Cargo.lock /src/
@@ -29,6 +29,15 @@ USER 1000:1000
 ENV HOTDESK_DATA=/data HOTDESK_WEB=0.0.0.0:8080 HOME=/tmp
 VOLUME /data
 CMD ["hotdesk-server", "run"]
+
+# ---- For real PCs: docker build --target package -o . -f deploy/Dockerfile . ----
+FROM archlinux:base-devel AS pack
+COPY deploy/session /pack
+COPY --from=binaries /out/bin /pack/bin
+RUN chown -R nobody /pack && cd /pack && runuser -u nobody -- env PKGDEST=/pack makepkg --nodeps && mkdir /out && cp *.pkg.tar.zst /out/hotdesk-client-x86_64.pkg.tar.zst
+
+FROM scratch AS package
+COPY --from=pack /out /
 
 # ---- What the PC starts from ----
 FROM archlinux:base AS guest

@@ -1,13 +1,25 @@
 <script>
   server let prompts = []
   server let notices = []
+  server let trial = false
 
   server fn answer(prompt, yes)
+  server fn keep(yes)
   server fn dismiss(notice)
   server fn clear()
 </script>
 
 <window title="Notifications" width=360 height=640>
+  {#if trial}
+    <div class="card ask">
+      <b>Keep this display setting?</b>
+      <p>The one before comes back by itself after 15 seconds.</p>
+      <div class="buttons">
+        <button class="primary" onclick={() => keep(true)}>Keep it</button>
+        <button onclick={() => keep(false)}>Go back</button>
+      </div>
+    </div>
+  {/if}
   {#each prompts as p (p.id)}
     <div class="card ask">
       <b>{p.title}</b>

@@ -40,7 +40,7 @@ impl Catalog {
 
     /// Signs a release and makes it the current one.
     pub fn publish(&self, store: &Store, me: &Identity, r: &Release) -> Result<Hash> {
-        let signed = me.sign(postcard::to_stdvec(r)?)?;
+        let signed = me.sign(r.encode())?;
         let (hash, _) = store.put(&postcard::to_stdvec(&signed)?, true)?;
         let mut all = self.all.lock().unwrap();
         let i = all.entry(r.app.clone()).or_default();
@@ -82,7 +82,7 @@ impl Catalog {
     pub fn read(store: &Store, h: &Hash) -> Result<Release> {
         let s: Signed = postcard::from_bytes(&store.read(h)?)?;
         // Our own signature. Clients check it, and against the right key.
-        Ok(postcard::from_bytes(s.data())?)
+        Release::decode(s.data())
     }
 
     pub fn list(&self, store: &Store) -> Vec<(App, Release)> {

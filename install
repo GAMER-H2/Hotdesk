@@ -1,0 +1,52 @@
+#!/bin/sh
+# Adds Hotdesk to the login screen of an Arch-based PC, such as CachyOS.
+#
+#   curl -fsSL https://raw.githubusercontent.com/GAMER-H2/hotdesk/main/install | sh -s SERVER
+#   curl -fsSL https://raw.githubusercontent.com/GAMER-H2/hotdesk/main/install | sh -s remove
+#
+# HOTDESK_PACKAGE can name another package, as a file or an address.
+set -eu
+
+main() {
+  what=${1:-}
+  package=${HOTDESK_PACKAGE:-https://github.com/GAMER-H2/hotdesk/releases/latest/download/hotdesk-client-x86_64.pkg.tar.zst}
+  keys=${XDG_CONFIG_HOME:-$HOME/.config}/hotdesk
+  fail() { echo "$1" >&2; exit 1; }
+
+  [ "$(id -u)" != 0 ] || fail "Run this as yourself, not as root. It asks for your password when it needs it."
+  command -v pacman > /dev/null || fail "This needs an Arch-based system, such as CachyOS."
+  # Questions are answered on the keyboard, because this script itself comes in as the input.
+  ask=/dev/tty
+  { : < $ask; } 2> /dev/null || ask=/dev/null
+  yes=
+  [ $ask = /dev/tty ] || yes=--noconfirm
+
+  case $what in
+    remove)
+      sudo pacman -Rs $yes hotdesk-client < $ask
+      rm -rf "$keys"
+      echo "Hotdesk is gone from this PC. Your desktop is still on the server, where you can remove this PC from the list."
+      return ;;
+    "" | -* | */* | *[[:space:]]*) fail "Say where your server is, for example: sh -s 192.168.1.10" ;;
+  esac
+  [ "$(uname -m)" = x86_64 ] || fail "There is only a version for x86-64 PCs."
+
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  file=$tmp/hotdesk-client-x86_64.pkg.tar.zst
+  echo "Downloading Hotdesk"
+  case $package in
+    http*) curl -fL --progress-bar -o "$file" "$package" ;;
+    *) cp "$package" "$file" ;;
+  esac
+  chmod 755 "$tmp"
+  sudo pacman -U $yes "$file" < $ask || fail "The packages could not be installed. If some were not found, update your system first: sudo pacman -Syu"
+  hotdesk-client --version > /dev/null || fail "Hotdesk doesn't start. Update your system, then try again: sudo pacman -Syu"
+
+  echo
+  HOTDESK_KEYS=$keys hotdesk-client join "$what" || fail "Hotdesk is installed, but the server hasn't let this PC in yet. Run this again, or log in to Hotdesk to see the code."
+  echo
+  echo "Done. Log out, choose Hotdesk as the session on the login screen, and log in."
+}
+
+main "$@"

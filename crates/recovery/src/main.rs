@@ -33,6 +33,7 @@ impl Logic for Tools {
             "join" => Do::Join(text(0), text(1)),
             "vpn" => Do::Vpn(text(0), on(1), text(2)),
             "readLog" => Do::Log,
+            "leave" => Do::Leave,
             "power" => Do::Power(text(0)),
             _ => return,
         });
@@ -62,6 +63,7 @@ fn watch(pc: &Pc, post: &Post) {
     let mut lost: Option<Instant> = None;
     loop {
         let (mut f, live) = pc.status();
+        f.push(("leaves", pc.leaves.into()));
         let since = if live { None } else { Some(*lost.get_or_insert_with(Instant::now)) };
         lost = since;
         let minutes = since.map_or(0, |s| s.elapsed().as_secs() / 60);
@@ -93,8 +95,13 @@ fn carry(o: Outcome, inst: &Instance, host: &mut Host, pc: &Pc, post: &Post) -> 
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).with_writer(std::io::stderr).init();
-    let env = |k: &str, or: &str| std::env::var_os(k).unwrap_or(or.into()).into();
-    let pc = Pc { run: env("HOTDESK_RUN", "/run/hotdesk"), data: env("HOTDESK_DATA", "/var/lib/hotdesk-client") };
+    let path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let pc = Pc {
+        run: path("HOTDESK_RUN").unwrap_or("/run/hotdesk".into()),
+        keys: path("HOTDESK_KEYS").or(path("HOTDESK_DATA")).unwrap_or("/var/lib/hotdesk-client".into()),
+        log: path("HOTDESK_LOG_FILE"),
+        leaves: path("HOTDESK_SESSION").is_some(),
+    };
     let app = compile("recovery.dmfl", include_str!("recovery.dmfl"), &|_| None).map_err(|e| anyhow!("{e}"))?;
     let (mut inst, _) = Instance::new(Arc::new(app), Box::new(Tools))?;
     let path = porthole_ipc::default_path();

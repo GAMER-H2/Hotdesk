@@ -5,6 +5,7 @@ mod desk;
 mod home;
 mod import;
 mod native;
+mod pcs;
 mod session;
 mod state;
 mod web;

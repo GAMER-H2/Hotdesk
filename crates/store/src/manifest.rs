@@ -41,6 +41,42 @@ pub struct Permissions {
     pub documents: bool,
     pub devices: bool,
     pub x11: bool,
+    pub audio: bool,
+}
+
+/// How releases were written before there was sound. A new one starts with a zero, which no old one does, because the
+/// first byte was the length of its ID.
+#[derive(Deserialize)]
+struct Before {
+    app: String,
+    name: String,
+    summary: String,
+    version: String,
+    arch: String,
+    icon: Option<Hash>,
+    manifest: Hash,
+    runtime: Option<Hash>,
+    command: Vec<String>,
+    env: Vec<(String, String)>,
+    permissions: [bool; 5],
+    size: u64,
+}
+
+impl Release {
+    pub fn encode(&self) -> Vec<u8> {
+        [vec![0], postcard::to_stdvec(self).expect("releases always encode")].concat()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if let Some(b) = b.strip_prefix(&[0]) {
+            return postcard::from_bytes(b).context("a release is damaged");
+        }
+        let b: Before = postcard::from_bytes(b).context("a release is damaged")?;
+        let [network, gpu, documents, devices, x11] = b.permissions;
+        // It can't say whether the app may make sounds. Nearly all may.
+        let permissions = Permissions { network, gpu, documents, devices, x11, audio: true };
+        Ok(Self { app: b.app, name: b.name, summary: b.summary, version: b.version, arch: b.arch, icon: b.icon, manifest: b.manifest, runtime: b.runtime, command: b.command, env: b.env, permissions, size: b.size })
+    }
 }
 
 /// Part of a file.
@@ -324,5 +360,15 @@ mod tests {
         let b = cut(&data);
         let old: HashSet<_> = a.iter().map(|p| p.hash).collect();
         assert!(b.iter().filter(|p| !old.contains(&p.hash)).count() <= 3);
+    }
+
+    #[test]
+    fn releases_from_before_sound() {
+        let h = Hash::of(b"x");
+        let old = (("org.x.Y", "Y", "", "1", "x86_64"), (None::<Hash>, h, Some(h)), (vec!["y"], Vec::<(String, String)>::new()), [true, true, false, false, true], 300u64);
+        let r = Release::decode(&postcard::to_stdvec(&old).unwrap()).unwrap();
+        assert_eq!((r.app.as_str(), r.size, r.permissions.x11, r.permissions.devices, r.permissions.audio), ("org.x.Y", 300, true, false, true));
+        let quiet = Release { permissions: Permissions { audio: false, ..r.permissions }, ..r };
+        assert_eq!(Release::decode(&quiet.encode()).unwrap(), quiet);
     }
 }

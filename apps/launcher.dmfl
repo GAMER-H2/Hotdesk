@@ -6,10 +6,12 @@
   server let apps = []
   server let me = ""
   server let host = ""
+  server let leaves = false
   client let query = ""
 
   server fn launch(app)
   server fn launchFirst(query)
+  server fn leave()
 
   client fn start(app) {
     launch(app)
@@ -40,7 +42,9 @@
     {/each}
     {#if apps.length == 0}<Empty text="Nothing is installed yet."/>{/if}
   </main>
-  <footer><img src="icon:screen" label="" class="s"/><span>{me}</span><img src="icon:server" label="" class="s"/><span>{host}</span></footer>
+  <footer><img src="icon:screen" label="" class="s"/><span>{me}</span><img src="icon:server" label="" class="s"/><span class="host">{host}</span>
+    {#if leaves}<button class="quiet out" label="Log out" onclick={() => { leave(); shell("close", "launcher") }}><img src="icon:leave" label="" class="s"/>Log out</button>{/if}
+  </footer>
 </window>
 
 <style>
@@ -54,5 +58,7 @@
   i { color: var(--dim); font-size: 12px; font-style: normal; }
   footer { display: flex; gap: 6px; align-items: center; padding: 10px 14px; color: var(--dim); font-size: 12px; border-top: 1px solid var(--line); }
   footer span { margin-right: 10px; }
+  .host { flex: 1; }
+  .out { height: 26px; padding: 0 9px; font-size: 13px; color: var(--fg); }
   .s { width: 14px; height: 14px; }
 </style>

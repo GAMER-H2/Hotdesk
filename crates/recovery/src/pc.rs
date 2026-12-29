@@ -16,7 +16,12 @@ use serde_json::{Value as Json, json};
 #[derive(Clone)]
 pub struct Pc {
     pub run: PathBuf,
-    pub data: PathBuf,
+    /// Where to note how to wake the server.
+    pub keys: PathBuf,
+    /// Where the log is, if not in the journal.
+    pub log: Option<PathBuf>,
+    /// Whether there is a login screen to go back to.
+    pub leaves: bool,
 }
 
 /// What to do, asked for by the interface.
@@ -29,6 +34,7 @@ pub enum Do {
     Vpn(String, bool, String),
     Log,
     Power(String),
+    Leave,
 }
 
 pub type Found = Vec<(&'static str, Value)>;
@@ -100,7 +106,7 @@ impl Pc {
     }
 
     fn mac_file(&self) -> PathBuf {
-        self.data.join("server.mac")
+        self.keys.join("server.mac")
     }
 
     /// The server can only be woken by its network card's address, which has to be noted while it is on.
@@ -187,8 +193,15 @@ impl Pc {
             }
             Do::Scan => Ok(network()),
             Do::Log => {
-                let all = out("journalctl", &["--boot", "--no-pager", "--output=cat", "--lines=200", "--unit=hotdesk-client", "--unit=porthole", "--unit=hotdesk-recovery"], None)?;
-                Ok(vec![("log", Value::List(all.lines().rev().map(|l| plain(l).into()).collect::<Vec<Value>>().into()))])
+                let all = match &self.log {
+                    Some(f) => String::from_utf8_lossy(&std::fs::read(f)?).into_owned(),
+                    None => out("journalctl", &["--boot", "--no-pager", "--output=cat", "--lines=200", "--unit=hotdesk-client", "--unit=porthole", "--unit=hotdesk-recovery"], None)?,
+                };
+                Ok(vec![("log", Value::List(all.lines().rev().take(200).map(|l| plain(l).into()).collect::<Vec<Value>>().into()))])
+            }
+            Do::Leave => {
+                self.ask(json!({ "do": "leave", "now": true }))?;
+                note("Logging out.")
             }
             Do::Power(what) => {
                 out("systemctl", &[if what == "restart" { "reboot" } else { "poweroff" }], None)?;

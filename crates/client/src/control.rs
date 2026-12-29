@@ -15,9 +15,9 @@ use tokio::{
     sync::{mpsc::UnboundedSender, oneshot},
 };
 
-use crate::{config::Config, session::Status};
+use crate::{config::Config, session::Ask};
 
-pub fn serve(at: &Path, link: Link, cfg: Config, asks: UnboundedSender<oneshot::Sender<Status>>, user: Option<u32>) -> Result<()> {
+pub fn serve(at: &Path, link: Link, cfg: Config, asks: UnboundedSender<Ask>, user: Option<u32>) -> Result<()> {
     let _ = std::fs::remove_file(at);
     let l = UnixListener::bind(at).with_context(|| format!("listening on {}", at.display()))?;
     std::fs::set_permissions(at, PermissionsExt::from_mode(0o600))?;
@@ -40,14 +40,15 @@ pub fn serve(at: &Path, link: Link, cfg: Config, asks: UnboundedSender<oneshot::
     Ok(())
 }
 
-async fn answer(line: &str, link: &Link, cfg: &Config, asks: &UnboundedSender<oneshot::Sender<Status>>) -> Result<Value> {
+async fn answer(line: &str, link: &Link, cfg: &Config, asks: &UnboundedSender<Ask>) -> Result<Value> {
     let v: Value = serde_json::from_str(line)?;
     match v["do"].as_str().unwrap_or_default() {
         "status" => {
             let (tx, rx) = oneshot::channel();
-            asks.send(tx)?;
+            asks.send(Ask::Status(tx))?;
             return Ok(serde_json::to_value(rx.await?)?);
         }
+        "leave" => asks.send(Ask::Leave { now: v["now"] == true })?,
         "retry" => link.retry_now(),
         "server" => {
             let a = v["address"].as_str().context("no address")?.trim();
