@@ -23,6 +23,7 @@ services:
   server:
     build: { context: ., dockerfile: deploy/Dockerfile, target: server }
     image: hotdesk-server:dev
+    hostname: hotdesk
     restart: unless-stopped
     init: true
     environment:

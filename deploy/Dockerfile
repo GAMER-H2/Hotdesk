@@ -7,9 +7,11 @@ FROM archlinux:base-devel AS build
 RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon pixman libinput seatd mesa libdrm systemd-libs fuse3 fontconfig \
  && pacman -Scc --noconfirm
 ENV CARGO_TARGET_DIR=/target CARGO_PROFILE_RELEASE_DEBUG=0
-ARG PORTHOLE=main DMFL=main
-RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --branch $PORTHOLE porthole
-RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --branch $DMFL dmfl-ui-host
+# Exact versions, so an update of them is never missed because of Docker's cache.
+ARG PORTHOLE=b72ecd605287b9995647f752f666408d4540c8bc
+ARG DMFL=d5b7f0af381d509a03c78da44300e14e2b6fb760
+RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --rev $PORTHOLE porthole
+RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --rev $DMFL dmfl-ui-host
 COPY Cargo.toml Cargo.lock /src/
 COPY crates /src/crates
 COPY apps /src/apps
@@ -22,7 +24,7 @@ FROM ${BINARIES} AS binaries
 FROM archlinux:base AS server
 RUN pacman -Syu --noconfirm --needed flatpak ostree ca-certificates && pacman -Scc --noconfirm
 COPY --from=binaries /out/bin/hotdesk-server /usr/bin/
-RUN install -d -o 1000 -g 1000 /data
+RUN useradd -u 1000 -d /data/home -M hotdesk && install -d -o 1000 -g 1000 /data
 USER 1000:1000
 ENV HOTDESK_DATA=/data HOTDESK_WEB=0.0.0.0:8080 HOME=/tmp
 VOLUME /data
