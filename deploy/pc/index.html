@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Hotdesk PC</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #131116; overflow: hidden; }
+  #screen { height: 100%; }
+  form:not([hidden]) { position: fixed; inset: 40% 0 auto; display: flex; gap: 8px; justify-content: center; }
+  input, button { font: 15px system-ui, sans-serif; padding: 8px 12px; border-radius: 7px; border: 1px solid #453f4c; background: #252329; color: #ece8ef; }
+  button { background: #f0a04b; border-color: #f0a04b; color: #2a1a05; }
+  p { position: fixed; inset: 50% 0 auto; margin: 0; text-align: center; color: #a29caa; font: 15px system-ui, sans-serif; pointer-events: none; }
+</style>
+<div id="screen"></div>
+<p id="note">Connecting</p>
+<form id="enter" hidden><input type="password" name="key" placeholder="Password" aria-label="Password" required><button>Sign in</button></form>
+<script type="module">
+  import RFB from "./core/rfb.js";
+  const note = document.getElementById("note"), enter = document.getElementById("enter");
+  let key = localStorage.getItem("hotdesk") || "";
+  async function connect() {
+    const ok = await fetch("check?key=" + encodeURIComponent(key)).catch(() => null);
+    if (ok?.status === 403) {
+      note.textContent = key ? "That password is wrong." : "";
+      enter.hidden = false;
+      enter.key.focus();
+      return;
+    }
+    if (!ok) { note.textContent = "The PC is off, or still starting"; return setTimeout(connect, 2000); }
+    const screen = new RFB(document.getElementById("screen"), location.origin.replace("http", "ws") + "/screen?key=" + key);
+    screen.scaleViewport = true;
+    screen.background = "transparent";
+    screen.qualityLevel = 8;
+    screen.addEventListener("connect", () => { note.textContent = ""; screen.focus(); });
+    screen.addEventListener("disconnect", () => { note.textContent = "The PC is off, or still starting"; setTimeout(connect, 2000); });
+  }
+  enter.onsubmit = e => {
+    e.preventDefault();
+    key = enter.key.value.trim();
+    localStorage.setItem("hotdesk", key);
+    enter.hidden = true;
+    enter.reset();
+    connect();
+  };
+  connect();
+</script>

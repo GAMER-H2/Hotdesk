@@ -1,0 +1,1 @@
+/dev/vdb /var/lib/hotdesk-client ext4 x-systemd.makefs,x-systemd.device-timeout=20s,discard,nofail 0 2

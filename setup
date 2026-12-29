@@ -1,0 +1,7 @@
+#!/bin/sh
+# Makes .env, with a secret that lets the virtual PCs in and a password for the pages. Shows the password.
+cd "$(dirname "$0")" || exit 1
+umask 077
+random() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
+[ -f .env ] || printf 'HOTDESK_TOKEN=%s\nPASSWORD=%s-%s-%s\n' "$(random 16)" "$(random 2)" "$(random 2)" "$(random 2)" > .env
+sed -n 's/^PASSWORD=/Password: /p' .env

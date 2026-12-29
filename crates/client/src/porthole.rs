@@ -39,7 +39,8 @@ pub fn start(path: PathBuf) -> UnboundedReceiver<News> {
 }
 
 async fn talk(mut c: Conn, tx: &UnboundedSender<News>, mut orders: UnboundedReceiver<FromSession>) -> Result<()> {
-    let fd = AsyncFd::new(rustix::io::fcntl_dupfd_cloexec(&c, 0)?)?;
+    // SAFETY: it owns this descriptor, which stays open and the same until it is dropped.
+    let fd = unsafe { AsyncFd::register(rustix::io::fcntl_dupfd_cloexec(&c, 0)?) }?;
     loop {
         let interest = if c.is_behind() { Interest::READABLE | Interest::WRITABLE } else { Interest::READABLE };
         tokio::select! {

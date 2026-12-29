@@ -63,6 +63,13 @@ impl App {
             ])
         };
         cx.set("windows", Value::list(windows.iter().map(row)));
+        let shown = |app: &str| d.windows.iter().any(|w| w.app == app && matches!(w.content, Content::Hosted { client, .. } if client == self.me));
+        let wait = |r: &(String, ClientId)| {
+            let id = desk::base(&r.0);
+            let name = d.apps.iter().find(|a| a.id == id).map_or(id, |a| &a.name);
+            Value::map([("id", Value::from(r.0.as_str())), ("name", name.into()), ("icon", icon(d, id))])
+        };
+        cx.set("starting", Value::list(s.runs.iter().filter(|r| r.1 == self.me && !shown(desk::base(&r.0))).map(wait)));
         let space = |x: &lift::Space| {
             let who: Vec<&str> = d.clients.iter().filter(|c| c.online && c.space == x.id).map(|c| c.name.as_str()).collect();
             let label = if who.is_empty() { format!("{}, nobody here", x.name) } else { format!("{}, with {}", x.name, who.join(", ")) };

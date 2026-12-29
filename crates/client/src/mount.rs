@@ -257,7 +257,9 @@ impl Filesystem for Fs {
     }
 
     fn release(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, _: Option<LockOwner>, _: bool, reply: ReplyEmpty) {
-        if let Some(o) = self.open.lock().unwrap().remove(&fh.0) {
+        // On a line of its own, so its lock is free again: `open` takes these two the other way round.
+        let o = self.open.lock().unwrap().remove(&fh.0);
+        if let Some(o) = o {
             let mut ways = self.ways.lock().unwrap();
             if let Some(w) = ways.get_mut(&o.ino) {
                 *(if o.direct { &mut w.direct } else { &mut w.through }) -= 1;

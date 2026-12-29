@@ -97,7 +97,12 @@ fn main() -> Result<()> {
     let pc = Pc { run: env("HOTDESK_RUN", "/run/hotdesk"), data: env("HOTDESK_DATA", "/var/lib/hotdesk-client") };
     let app = compile("recovery.dmfl", include_str!("recovery.dmfl"), &|_| None).map_err(|e| anyhow!("{e}"))?;
     let (mut inst, _) = Instance::new(Arc::new(app), Box::new(Tools))?;
-    let mut host = Host::new(porthole_ipc::default_path(), Target::Recovery);
+    let path = porthole_ipc::default_path();
+    // The screen may need a little longer to start.
+    while !path.exists() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut host = Host::new(path, Target::Recovery);
     show(&inst, &mut host)?;
     let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)?;
     let (tx, rx): (_, Receiver<Found>) = channel();

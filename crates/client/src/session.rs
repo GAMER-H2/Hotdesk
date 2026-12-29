@@ -422,7 +422,6 @@ impl Session {
                     self.port(p::FromSession::CloseLocal { local: *local });
                 }
             }
-            Tell::Notify { title, text } => self.act(Action::Notify { title, text }),
             Tell::Again { app } => self.act(Action::Launch { app, file: None }),
             Tell::Ended { run, error } => {
                 self.runs.remove(&run);

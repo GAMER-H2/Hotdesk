@@ -31,7 +31,8 @@ Environment:
   HOTDESK_NAME            name of the server (its host name)
   HOTDESK_TOKEN           PCs that know this secret join without approval
   HOTDESK_LISTEN          address for PCs (0.0.0.0:7443, UDP)
-  HOTDESK_WEB             address of the page, which has no sign-in (127.0.0.1:8080)";
+  HOTDESK_WEB             address of the page (127.0.0.1:8080)
+  HOTDESK_PASSWORD        for the page, needed if other computers can reach it";
 
 fn env(k: &str, or: &str) -> String {
     std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or(or.into())

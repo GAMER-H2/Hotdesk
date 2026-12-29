@@ -1,0 +1,13 @@
+# A root shell for whoever runs the virtual PC. Nothing outside of its container reaches it.
+[Unit]
+Description=Shell on %I
+ConditionVirtualization=vm
+
+[Service]
+ExecStart=-/usr/bin/agetty --autologin root --noclear %I 115200 linux
+Restart=always
+TTYPath=/dev/%I
+UtmpIdentifier=%I
+
+[Install]
+WantedBy=multi-user.target

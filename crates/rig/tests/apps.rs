@@ -112,3 +112,18 @@ fn an_app_runs_moves_and_keeps_its_data() {
     b.text("exit\n");
     until("its end", || b.window("Shell").is_none().then_some(()));
 }
+
+/// Real programs open hundreds of files from many threads.
+#[test]
+fn many_files_can_be_opened_at_once() {
+    let dir = folder();
+    let s = Server::new(dir.path());
+    let p = package(dir.path());
+    let run = "#!/bin/sh\nfor t in 1 2 3 4 5 6 7 8; do (i=0; while [ $i -lt 1500 ]; do read x < /app/share/note; read y < /app/bin/begin; i=$((i+1)); done) & done; wait\necho done > $HOME/Files/finished\n";
+    std::fs::write(Path::new(&p).join("files/bin/begin"), run).unwrap();
+    s.run(&["import", &p]);
+    let mut a = Pc::new(&s, "Desk PC", (1280, 720));
+    a.live();
+    a.launch("shell");
+    within("every file", 60, || std::fs::read(s.home().join("finished")).ok().filter(|t| t == b"done\n"));
+}

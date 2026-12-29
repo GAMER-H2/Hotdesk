@@ -1,0 +1,17 @@
+[Unit]
+Description=Porthole, the screen
+Wants=seatd.service
+After=seatd.service systemd-user-sessions.service
+StartLimitIntervalSec=0
+
+[Service]
+User=hotdesk
+Environment=LIBSEAT_BACKEND=seatd PORTHOLE_SOCKET=/run/porthole/porthole.sock XDG_RUNTIME_DIR=/run/porthole XDG_CACHE_HOME=/run/porthole/cache
+RuntimeDirectory=porthole
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/porthole --drm
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

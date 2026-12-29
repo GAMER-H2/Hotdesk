@@ -139,7 +139,7 @@ impl Pc {
             return "This PC has no network".into();
         }
         let Some(ip) = (host(server), 1u16).to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| a.ip()) else {
-            return format!("{} can't be found on this network", host(server));
+            return format!("No “{}” on this network", host(server));
         };
         if answers(ip) {
             // The server knows best why it doesn't let this PC in.

@@ -1,0 +1,3 @@
+#!/bin/bash
+# Lets systemd keep changes to the read-only root in memory, which mkinitcpio leaves out.
+build() { add_systemd_unit systemd-volatile-root.service; }

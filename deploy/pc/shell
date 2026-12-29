@@ -1,0 +1,3 @@
+#!/bin/sh
+# docker compose exec pc shell: a root shell on the virtual PC. Ctrl+] leaves it.
+exec socat "$(tty),raw,echo=0,escape=0x1d" unix-connect:/run/shell.sock

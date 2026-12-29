@@ -1,0 +1,56 @@
+# The server and a virtual PC. A second PC: docker compose --profile second up -d
+name: hotdesk
+
+x-stevedore95:
+  title: Hotdesk
+  icon: https://raw.githubusercontent.com/GAMER-H2/hotdesk/main/assets/icon.svg
+  web: { service: pc, port: 8080, path: / }
+
+x-pc: &pc
+  build: { context: ., dockerfile: deploy/Dockerfile, target: pc }
+  image: hotdesk-pc:dev
+  restart: unless-stopped
+  init: true
+  depends_on: [server]
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID]
+  security_opt: ["no-new-privileges:true"]
+  # KVM and the graphics card, if there are any. Each PC sees /dev in /host, and only these two open.
+  device_cgroup_rules: ["c 10:232 rwm", "c 226:* rwm"]
+  stop_grace_period: 20s
+
+services:
+  server:
+    build: { context: ., dockerfile: deploy/Dockerfile, target: server }
+    image: hotdesk-server:dev
+    restart: unless-stopped
+    init: true
+    environment:
+      HOTDESK_NAME: ${HOTDESK_NAME:-Home server}
+      HOTDESK_TOKEN: ${HOTDESK_TOKEN:?run ./setup first}
+      HOTDESK_PASSWORD: ${PASSWORD}
+    ports:
+      - "${WEB_ADDRESS:-0.0.0.0}:${WEB_PORT:-7480}:8080"
+      # Set LISTEN=0.0.0.0 in .env to let real PCs in.
+      - "${LISTEN:-127.0.0.1}:7443:7443/udp"
+    volumes: ["server:/data"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  pc:
+    <<: *pc
+    environment: { NAME: Desk-PC, TOKEN: "${HOTDESK_TOKEN}", PASSWORD: "${PASSWORD}" }
+    ports: ["${WEB_ADDRESS:-0.0.0.0}:${PC_PORT:-7481}:8080"]
+    volumes: ["/dev:/host:ro", "pc:/data"]
+
+  laptop:
+    <<: *pc
+    profiles: [second]
+    environment: { NAME: Laptop, TOKEN: "${HOTDESK_TOKEN}", PASSWORD: "${PASSWORD}", WIDTH: 1024, HEIGHT: 640 }
+    ports: ["${WEB_ADDRESS:-0.0.0.0}:${LAPTOP_PORT:-7482}:8080"]
+    volumes: ["/dev:/host:ro", "laptop:/data"]
+
+volumes:
+  server:
+  pc:
+  laptop:

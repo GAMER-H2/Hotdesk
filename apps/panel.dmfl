@@ -2,6 +2,7 @@
   import Icon from "std/icon"
 
   server let windows = []
+  server let starting = []
   server let spaces = []
   server let clock = ""
   server let date = ""
@@ -27,6 +28,9 @@
         <Icon src={w.icon} name={w.app} size=20/>
         <span>{w.title}</span>
       </button>
+    {/each}
+    {#each starting as a (a.id)}
+      <div class="wait" label="{a.name} is starting"><Icon src={a.icon} name={a.name} size=20/><span>{a.name} is starting</span></div>
     {/each}
   </div>
   <div class="spaces">
@@ -59,6 +63,7 @@
   .task.active { background: var(--press); border-bottom: 2px solid var(--accent); }
   .task.away { color: var(--dim); }
   .task.hidden { color: var(--dim); }
+  .wait { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px 0 7px; color: var(--dim); font-size: 13px; white-space: nowrap; }
   .spaces { display: flex; gap: 2px; align-items: center; padding: 3px; border-radius: 9px; background: rgba(255, 255, 255, 0.04); }
   .space { height: 28px; padding: 0 9px; gap: 5px; font-size: 13px; color: var(--dim); }
   .space.here { background: var(--raised); color: var(--fg); }

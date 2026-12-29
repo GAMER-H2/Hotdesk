@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{TryStreamExt, stream};
 use hotdesk_store::{Cut, Index, Manifest, Piece, Release, Store, open_chunk, restore, scan};
 use lift::{Class, DeviceId, Failure, Hash, LeaseId, Request, Response, RunId, StartApp, link::Link, net};
 use serde::{Deserialize, Serialize};
@@ -51,7 +51,6 @@ pub enum Tell {
     Listen { run: RunId, path: PathBuf },
     /// Asks its windows to close, as if someone had clicked on the cross.
     CloseWindows { run: RunId },
-    Notify { title: String, text: String },
     /// Its lease was lost, and everything is safe now, so it may start again.
     Again { app: String },
     Ended { run: RunId, error: Option<String> },

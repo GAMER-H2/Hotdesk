@@ -114,7 +114,9 @@ impl Desk {
             None => self.new_space(id, name.into(), &mut out),
         };
         self.fit(id, &mut out);
-        let c = Client { id, name: name.into(), space, online: true, focus: None };
+        // The window that its screen gives the keyboard to.
+        let focus = self.state.windows.iter().filter(|w| w.space == space && w.state != WindowState::Minimized).max_by_key(|w| w.z).map(|w| w.id);
+        let c = Client { id, name: name.into(), space, online: true, focus };
         self.put_client(c, &mut out);
         // What this client no longer runs is gone. What it runs and nobody here knows of can't go on.
         let gone: Vec<RunId> = self.runs.iter().filter(|(r, x)| x.client == id && !running.contains(r)).map(|r| *r.0).collect();

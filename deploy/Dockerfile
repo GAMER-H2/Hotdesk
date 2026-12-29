@@ -1,0 +1,63 @@
+# The server, and a virtual PC to use it with.
+#
+# Targets: server, pc. With BINARIES set to an image that has them in /out, nothing is compiled.
+ARG BINARIES=build
+
+FROM archlinux:base-devel AS build
+RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon pixman libinput seatd mesa libdrm systemd-libs fuse3 \
+ && pacman -Scc --noconfirm
+ENV CARGO_TARGET_DIR=/target CARGO_PROFILE_RELEASE_DEBUG=0
+ARG PORTHOLE=main DMFL=main
+RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --branch $PORTHOLE porthole \
+ && cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --branch $DMFL dmfl-ui-host
+COPY Cargo.toml Cargo.lock /src/
+COPY crates /src/crates
+COPY apps /src/apps
+RUN cd /src && cargo build --locked --release -p hotdesk-server -p hotdesk-client -p hotdesk-recovery \
+ && cp /target/release/hotdesk-server /target/release/hotdesk-client /target/release/hotdesk-recovery /out/bin/
+
+FROM ${BINARIES} AS binaries
+
+# ---- The server ----
+FROM archlinux:base AS server
+RUN pacman -Syu --noconfirm --needed flatpak ostree ca-certificates && pacman -Scc --noconfirm
+COPY --from=binaries /out/bin/hotdesk-server /usr/bin/
+RUN install -d -o 1000 -g 1000 /data
+USER 1000:1000
+ENV HOTDESK_DATA=/data HOTDESK_WEB=0.0.0.0:8080 HOME=/tmp
+VOLUME /data
+CMD ["hotdesk-server", "run"]
+
+# ---- What the PC starts from ----
+FROM archlinux:base AS guest
+COPY deploy/guest/mkinitcpio.conf /etc/mkinitcpio.conf.d/hotdesk.conf
+COPY deploy/guest/volatile /etc/initcpio/install/volatile
+RUN pacman -Syu --noconfirm --needed linux mkinitcpio erofs-utils e2fsprogs networkmanager iputils mesa vulkan-intel vulkan-radeon seatd libinput \
+      libxkbcommon pixman fuse3 bubblewrap xorg-xwayland xwayland-satellite inter-font noto-fonts noto-fonts-emoji ttf-jetbrains-mono adwaita-cursors \
+ && pacman -Scc --noconfirm
+COPY --from=binaries /out/bin/porthole /out/bin/ui-host /out/bin/hotdesk-client /out/bin/hotdesk-recovery /usr/bin/
+COPY deploy/guest/units /etc/systemd/system
+COPY deploy/guest/fstab /etc/fstab
+RUN ln -s /dev/null /etc/tmpfiles.d/systemd-resolve.conf && useradd -u 1000 -G seat,video,render,input hotdesk && passwd -l root \
+ && systemctl enable NetworkManager seatd porthole hotdesk-client hotdesk-recovery shell@hvc0 \
+ && systemctl disable getty@tty1 && systemctl mask serial-getty@ttyS0 systemd-firstboot systemd-homed systemd-networkd systemd-resolved systemd-timesyncd NetworkManager-wait-online \
+ && install -d /var/lib/hotdesk-client /boot/pc && rm -f /etc/machine-id && touch /etc/machine-id \
+ && mkinitcpio -k "$(ls /usr/lib/modules)" -g /boot/pc/initrd && cp /usr/lib/modules/*/vmlinuz /boot/pc/vmlinuz \
+ && cd /usr/lib/modules/*/kernel/drivers && rm -rf media infiniband iio staging net/wireless net/ethernet gpu/drm/amd gpu/drm/nouveau gpu/drm/i915 gpu/drm/xe gpu/drm/radeon scsi \
+ && depmod "$(ls /usr/lib/modules)" \
+ && rm -rf /boot/*.img /boot/vmlinuz-linux /usr/lib/modules/*/vmlinuz /usr/lib/*.a /usr/include /usr/share/{doc,man,info,gtk-doc,gir-1.0,i18n,locale}
+
+FROM guest AS disk
+# Its root is read-only. What changes while it runs is kept in memory, and lost when it is turned off.
+RUN --mount=type=bind,from=guest,target=/pc mkdir /out && cp /pc/boot/pc/* /out/ && mkfs.erofs -d1 -zlz4hc -C65536 --exclude-path=boot --exclude-path=etc/resolv.conf --exclude-path=proc/self /out/root.erofs /pc
+
+# ---- The virtual PC ----
+FROM alpine:3.23 AS pc
+RUN apk add --no-cache qemu-system-x86_64 qemu-img qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci qemu-hw-display-virtio-gpu-gl qemu-hw-display-virtio-gpu-pci-gl \
+      qemu-ui-egl-headless qemu-ui-opengl mesa-dri-gallium mesa-egl mesa-gbm mesa-gles mesa-gl nginx novnc socat
+COPY deploy/pc/nginx.conf /etc/nginx/nginx.conf
+COPY deploy/pc/index.html /usr/share/novnc/index.html
+COPY deploy/pc/start deploy/pc/shell /usr/local/bin/
+COPY --from=disk /out /pc
+VOLUME /data
+CMD ["start"]

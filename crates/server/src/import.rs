@@ -89,39 +89,30 @@ fn ini(text: &str) -> HashMap<(String, String), String> {
 }
 
 struct Flathub<'a> {
-    repo: PathBuf,
     work: &'a Path,
     say: Say<'a>,
 }
 
-const FLATHUB: &str = "https://dl.flathub.org/repo";
-
 impl<'a> Flathub<'a> {
-    /// A repository in `work`, which the caller removes. Chunks replace it, and it would only take space.
+    /// An installation of Flatpak in `work`, which the caller removes. Chunks replace it, and it would only take space.
     fn open(work: &'a Path, say: Say<'a>) -> Result<Self> {
-        let f = Self { repo: work.join("repo"), work, say };
-        f.ostree(&["init", "--mode=bare-user-only"])?;
-        // The key comes over HTTPS from Flathub itself, as it does for `flatpak remote-add`.
-        let about = run(Command::new("curl").args(["-fsSL", "--proto", "=https", &format!("{FLATHUB}/flathub.flatpakrepo")]))?;
-        let key = ini(&about).remove(&("Flatpak Repo".into(), "GPGKey".into())).context("Flathub has no key")?;
-        let key = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, key)?;
-        fs::write(work.join("key"), key)?;
-        f.ostree(&["remote", "add", "--gpg-import", &work.join("key").to_string_lossy(), "flathub", FLATHUB])?;
+        let f = Self { work, say };
+        f.flatpak(&["remote-add", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo"])?;
         Ok(f)
     }
 
-    fn ostree(&self, args: &[&str]) -> Result<String> {
-        run(Command::new("ostree").arg(format!("--repo={}", self.repo.display())).args(args))
+    fn flatpak(&self, args: &[&str]) -> Result<String> {
+        run(Command::new("flatpak").arg("--user").args(args).env("FLATPAK_USER_DIR", self.work.join("flatpak")))
     }
 
-    /// Downloads one, checks its signature and unpacks it.
+    /// Downloads one, which checks its signature, and unpacks it.
     fn get(&self, r: &str) -> Result<(PathBuf, String)> {
         (self.say)(&format!("Downloading {}", r.split('/').nth(1).unwrap_or(r)));
-        self.ostree(&["pull", "--depth=0", "flathub", r])?;
-        let to = self.work.join(r.replace('/', "_"));
-        self.ostree(&["checkout", "-U", r, &to.to_string_lossy()]).or_else(|_| self.ostree(&["checkout", "-U", &format!("flathub:{r}"), &to.to_string_lossy()]))?;
-        let commit = self.ostree(&["rev-parse", &format!("flathub:{r}")])?;
-        Ok((to, commit.trim().into()))
+        self.flatpak(&["install", "--noninteractive", "--no-deploy", "--no-related", "--no-deps", "flathub", r])?;
+        let (to, from) = (self.work.join(r.replace('/', "_")), format!("flathub:{r}"));
+        let ostree = |args: &[&str]| run(Command::new("ostree").arg(format!("--repo={}", self.work.join("flatpak/repo").display())).args(args));
+        ostree(&["checkout", "-UH", &from, &to.to_string_lossy()])?;
+        Ok((to, ostree(&["rev-parse", &from])?.trim().into()))
     }
 }
 

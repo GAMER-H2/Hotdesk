@@ -1,0 +1,17 @@
+[Unit]
+Description=Hotdesk
+After=porthole.service NetworkManager.service
+RequiresMountsFor=/var/lib/hotdesk-client
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PORTHOLE_SOCKET=/run/porthole/porthole.sock HOTDESK_UI_HOST=/usr/bin/ui-host
+RuntimeDirectory=hotdesk
+ExecStart=/usr/bin/hotdesk-client run
+# It pauses apps with control groups of its own.
+Delegate=yes
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

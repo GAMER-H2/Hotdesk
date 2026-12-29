@@ -13,13 +13,15 @@
   button, input, select { font: inherit; padding: 5px 12px; border-radius: 7px; border: 1px solid var(--line); background: light-dark(#fff, #29252e); color: inherit; }
   button { cursor: pointer; } button.main { background: var(--accent); border-color: var(--accent); color: #1c1206; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  form { display: flex; gap: 8px; margin: 12px 0; } form input { flex: 1; min-width: 0; }
+  form:not([hidden]) { display: flex; gap: 8px; margin: 12px 0; } form input { flex: 1; min-width: 0; }
   #said { position: sticky; top: 0; padding: 8px 12px; border-radius: 7px; background: light-dark(#f3e3cf, #43301a); margin-top: 12px; }
   #said:empty { display: none; }
 </style>
 <h1 id="name">Hotdesk</h1>
 <p class="dim" id="sum"></p>
 <div id="said" role="status"></div>
+<form id="enter" hidden><input name="key" type="password" aria-label="Password" placeholder="Password" required autofocus><button class="main">Sign in</button></form>
+<main id="all" hidden>
 <h2>PCs</h2>
 <div id="devices"></div>
 <h2>Apps</h2>
@@ -27,14 +29,16 @@
 <div id="apps"></div>
 <h2>Data of apps</h2>
 <div id="states"></div>
+</main>
 <script>
+let key = localStorage.getItem("hotdesk") || "1";
 const $ = id => document.getElementById(id), size = n => n > 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.round(n / 1e6) + " MB";
 const when = t => new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 function el(tag, text, props) { const e = document.createElement(tag); if (text != null) e.textContent = text; return Object.assign(e, props); }
 async function act(cmd, ask) {
   if (ask && !confirm(ask)) return;
   try {
-    const r = await fetch("api", { method: "POST", headers: { "X-Hotdesk": "1" }, body: JSON.stringify(cmd) }), j = await r.json();
+    const r = await fetch("api", { method: "POST", headers: { "X-Hotdesk": key }, body: JSON.stringify(cmd) }), j = await r.json();
     $("said").textContent = j.error ? "That didn't work: " + j.error : j.text;
   } catch { $("said").textContent = "The server doesn't answer."; }
   load();
@@ -49,7 +53,13 @@ function row(title, text, ...buttons) {
 let last = "";
 async function load() {
   let s;
-  try { s = await (await fetch("api")).json(); } catch { $("sum").textContent = "The server doesn't answer."; last = ""; return; }
+  try {
+    const r = await fetch("api", { headers: { "X-Hotdesk": key } });
+    $("enter").hidden = r.status !== 401;
+    $("all").hidden = !r.ok;
+    if (r.status === 401) { if (key !== "1") $("said").textContent = "That password is wrong."; key = "1"; last = ""; return; }
+    s = await r.json();
+  } catch { $("sum").textContent = "The server doesn't answer."; last = ""; return; }
   const text = JSON.stringify(s);
   if (text === last || document.activeElement?.tagName === "SELECT") return;
   last = text;
@@ -73,6 +83,7 @@ async function load() {
   if (!s.states.length) $("states").append(el("p", "Nothing yet.", { className: "dim" }));
 }
 $("import").onsubmit = e => { e.preventDefault(); act({ do: "import", what: e.target.what.value.trim() }); e.target.reset(); setTimeout(load, 300); };
+$("enter").onsubmit = e => { e.preventDefault(); key = e.target.key.value.trim(); localStorage.setItem("hotdesk", key); $("said").textContent = ""; e.target.reset(); load(); };
 load(); setInterval(load, 2000);
 </script>
 </html>

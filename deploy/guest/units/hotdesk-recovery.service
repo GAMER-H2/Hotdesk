@@ -1,0 +1,13 @@
+[Unit]
+Description=Recovery tools of Hotdesk
+After=porthole.service
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PORTHOLE_SOCKET=/run/porthole/porthole.sock
+ExecStart=/usr/bin/hotdesk-recovery
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

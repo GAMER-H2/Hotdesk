@@ -1,6 +1,6 @@
 //! The page of the server, for approving PCs and installing apps, and the commands that do the same.
 //!
-//! It has no sign-in of its own, so it must only be reachable by people who may do these things.
+//! It can be asked for a password, and other computers can't reach it without one.
 
 use std::{
     io::{Read, Write},
@@ -37,6 +37,9 @@ pub enum Cmd {
 }
 
 pub async fn serve(s: Arc<Server>, at: SocketAddr) -> Result<()> {
+    if !at.ip().is_loopback() && password().is_none() {
+        bail!("set HOTDESK_PASSWORD, because other computers can reach {at}");
+    }
     let app = Router::new().route("/", get(async || (guard(), Html(include_str!("page.html"))))).route("/api", get(state).post(post_)).with_state(s);
     let l = tokio::net::TcpListener::bind(at).await.with_context(|| format!("opening {at}"))?;
     Ok(axum::serve(l, app).await?)
@@ -57,25 +60,39 @@ fn local(h: &HeaderMap) -> bool {
     !name.contains('.') || [".local", ".lan", ".home.arpa", ".internal", ".ts.net"].iter().any(|e| name.ends_with(e))
 }
 
+/// `HOTDESK_PASSWORD`, if there is one.
+fn password() -> Option<String> {
+    std::env::var("HOTDESK_PASSWORD").ok().filter(|p| !p.is_empty())
+}
+
+/// Whether a request may see and change things. The header is needed even without a password: a page elsewhere can't
+/// send it without asking first, and nobody answers that question.
+fn check(h: &HeaderMap, need: Option<&str>) -> Result<(), (StatusCode, Json<Value>)> {
+    if !local(h) {
+        return Err(refuse(StatusCode::FORBIDDEN, "unknown host name".into()));
+    }
+    let Some(have) = h.get("x-hotdesk") else { return Err(refuse(StatusCode::FORBIDDEN, "this didn't come from the page of the server".into())) };
+    // Hashes, so the time it takes says nothing about how much was right.
+    if need.is_some_and(|n| Hash::of(n.as_bytes()) != Hash::of(have.as_bytes())) {
+        return Err(refuse(StatusCode::UNAUTHORIZED, "wrong password".into()));
+    }
+    Ok(())
+}
+
 type Answer = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 fn refuse(code: StatusCode, why: String) -> (StatusCode, Json<Value>) {
     (code, Json(json!({ "error": why })))
 }
 
-async fn state(State(s): State<Arc<Server>>, h: HeaderMap) -> impl IntoResponse {
-    if !local(&h) {
-        return Err(refuse(StatusCode::FORBIDDEN, "unknown host name".into()));
-    }
+async fn state(State(s): State<Arc<Server>>, h: HeaderMap) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    check(&h, password().as_deref())?;
     let v = tokio::task::spawn_blocking(move || overview(&s)).await.map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(v)))
 }
 
 async fn post_(State(s): State<Arc<Server>>, h: HeaderMap, body: String) -> Answer {
-    // A page elsewhere can't send this header without asking first, and nobody answers that question.
-    if !local(&h) || !h.contains_key("x-hotdesk") {
-        return Err(refuse(StatusCode::FORBIDDEN, "this didn't come from the page of the server".into()));
-    }
+    check(&h, password().as_deref())?;
     let cmd: Cmd = serde_json::from_str(&body).map_err(|e| refuse(StatusCode::BAD_REQUEST, e.to_string()))?;
     match tokio::task::spawn_blocking(move || run(&s, cmd)).await {
         Ok(Ok(text)) => Ok(Json(json!({ "text": text }))),
@@ -159,7 +176,7 @@ fn run(s: &Server, c: Cmd) -> Result<String> {
 pub fn ask(port: u16, cmd: Option<&Cmd>) -> Result<Value> {
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).context("Hotdesk isn't running here")?;
     let body = cmd.map(serde_json::to_string).transpose()?;
-    let head = format!("{} /api HTTP/1.0\r\nHost: localhost\r\nX-Hotdesk: 1\r\nContent-Length: {}\r\n\r\n", if body.is_some() { "POST" } else { "GET" }, body.as_ref().map_or(0, String::len));
+    let head = format!("{} /api HTTP/1.0\r\nHost: localhost\r\nX-Hotdesk: {}\r\nContent-Length: {}\r\n\r\n", if body.is_some() { "POST" } else { "GET" }, password().unwrap_or("1".into()), body.as_ref().map_or(0, String::len));
     c.write_all((head + &body.unwrap_or_default()).as_bytes())?;
     let mut r = String::new();
     c.read_to_string(&mut r)?;
@@ -175,9 +192,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_local_names() {
+    fn only_from_here_and_with_the_password() {
         let ok = |h: &str| local(&[(header::HOST, h.parse().unwrap())].into_iter().collect());
         assert!(ok("192.168.1.5:8080") && ok("localhost:8080") && ok("server") && ok("[::1]:80") && ok("box.local:9600"));
+        let may = |key: &str, need| check(&[(header::HOST, "server".parse().unwrap()), ("x-hotdesk".parse().unwrap(), key.parse().unwrap())].into_iter().collect(), need).is_ok();
+        assert!(may("1", None) && may("right", Some("right")) && !may("wrong", Some("right")) && !may("1", Some("right")));
         assert!(!ok("evil.example:8080") && !ok("192.168.1.5.evil.example"));
     }
 }
