@@ -196,6 +196,13 @@ impl States {
         let _ = self.save(&all);
     }
 
+    /// A client was removed, and holds nothing any more.
+    pub fn forget(&self, client: ClientId) -> Result<(), Failure> {
+        let mut all = self.all.lock().unwrap();
+        all.values_mut().for_each(|f| drop(f.lease.take_if(|l| l.client == client)));
+        self.save(&all)
+    }
+
     /// A client is back. Runs it no longer has lose their lease soon, but not before it had time to send what they left.
     pub fn settle(&self, client: ClientId, running: &[RunId]) {
         let mut all = self.all.lock().unwrap();
@@ -276,6 +283,12 @@ mod tests {
         assert_eq!(st.commit(&s, 1, l, 1, &data(&s, "late"), false), Err(Failure::LeaseEnded));
         assert!(matches!(st.leftover(&s, 1, "ff", 1, &data(&s, "late")), Ok(Leftover::Kept)));
         assert!(matches!(st.leftover(&s, 1, "ff", 2, &data(&s, "after")), Ok(Leftover::Merged(3))));
+
+        // Its holder is removed for good.
+        st.lease(1, name, "ff", 12).unwrap();
+        st.forget(1).unwrap();
+        assert!(st.lease(2, name, "ff", 13).is_ok());
+        st.forget(2).unwrap();
 
         let again = States::open(t.path().join("state.json")).unwrap();
         let (_, versions, kept, _) = again.list().remove(0);

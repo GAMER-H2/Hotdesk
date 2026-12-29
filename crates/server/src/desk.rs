@@ -462,7 +462,7 @@ impl Desk {
         }
         if !self.online(host) {
             // Its lease runs on until it expires, because that client may hold changes nobody else has seen.
-            let text = format!("{} is not connected. {} can move once it is back, or start with a separate profile.", self.name(host), w.title);
+            let text = format!("{} is not connected. {} can move once it is back, or once that PC is removed on the server's page.", self.name(host), w.title);
             return self.tell(by, "Not moved", &text, out);
         }
         if self.prompts.iter().any(|p| matches!(p.kind, Ask::GiveAway { window: x, .. } if x == window)) {

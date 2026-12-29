@@ -312,9 +312,8 @@ impl Server {
         if let Some((conn, _)) = self.links.lock().unwrap().remove(&d.client) {
             conn.close(2u32.into(), b"revoked");
         }
-        self.states.presence(d.client, false);
         self.change(0, 0, |x| x.forget(d.client));
-        Ok(())
+        Ok(self.states.forget(d.client)?)
     }
 
     /// Whether this PC may come in, and its number.
