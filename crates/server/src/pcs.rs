@@ -85,7 +85,7 @@ impl Server {
             PcAsk::Leave => {
                 if self.desk.lock().unwrap().runs.values().any(|r| r.client == c) {
                     let name = self.pcs.lock().unwrap().get(&c).map(|k| k.name.clone()).unwrap_or_default();
-                    self.mention(&format!("{name} is logging out"), "Its apps are closing and saving their data.");
+                    self.mention(&format!("{name} is logging out"), "Its apps are closing.");
                 }
                 self.send(c, ToClient::Leave);
             }

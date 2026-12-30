@@ -1,9 +1,9 @@
 # 3. Size of chunks
 
-**Decided:** 256 KiB on average for programs, 64 KiB for the data of apps.
+**Decided:** 256 KiB on average.
 
-Files are cut where their content says so (FastCDC). Measured with
-`cargo run --release -p hotdesk-store --example cuts`, on the update of Firefox to 162.0.2:
+Files are cut where their content says so (FastCDC). Measured on the update of Firefox to 162.0.2, when
+apps still came from Flathub:
 
 | Average | Chunks | List of files | Stored | Fetched by the update | Time |
 | --- | --- | --- | --- | --- | --- |
@@ -13,8 +13,7 @@ Files are cut where their content says so (FastCDC). Measured with
 | 512 KiB | 641 | 49 KB | 126.5 MiB | 80.7 MiB | 0.90 s |
 | 1 MiB | 394 | 41 KB | 125.2 MiB | 85.8 MiB | 0.91 s |
 
-Smaller chunks barely help an update, and make more work. Data of apps changes a little at a
-time and is saved every few seconds, so it gets smaller ones.
+Smaller chunks barely help an update, and make more work.
 
 More than half of Firefox is fetched again, because its programs change throughout and
 `omni.ja` is one packed file. Only one version of SuperTuxKart was available, so there is no

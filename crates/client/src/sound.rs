@@ -25,12 +25,12 @@ pub struct Speaker {
 }
 
 /// Where apps send their sounds.
-pub fn socket() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("pulse/native")).filter(|p| p.exists())
+pub fn folder() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?)).filter(|p| p.join("pulse/native").exists())
 }
 
 pub fn start() -> Option<Speaker> {
-    socket()?;
+    folder()?;
     let (orders, mut todo) = unbounded_channel();
     let (tx, news) = unbounded_channel();
     tokio::spawn(async move {

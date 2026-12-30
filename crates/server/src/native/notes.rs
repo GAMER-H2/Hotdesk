@@ -1,4 +1,4 @@
-use std::{any::Any, time::Duration};
+use std::{any::Any, path::PathBuf, time::Duration};
 
 use dmfl_sdk::{Cx, Logic, scene::Value};
 
@@ -20,6 +20,10 @@ pub fn make(sys: Sys) -> Box<dyn Logic> {
 }
 
 impl Notes {
+    fn at(&self) -> Option<PathBuf> {
+        self.sys.file.as_ref().map(|f| self.sys.home.root().join(f))
+    }
+
     fn title(&self, cx: &mut Cx) {
         let name = self.sys.file.as_deref().map_or("Untitled", |f| f.rsplit('/').next().unwrap_or(f));
         cx.set("name", name);
@@ -27,12 +31,11 @@ impl Notes {
     }
 
     fn save(&mut self, cx: &mut Cx) {
-        let (Some(file), Some(text)) = (self.sys.file.clone(), cx.doc("text")) else {
+        let (Some(file), Some(text)) = (self.at(), cx.doc("text")) else {
             cx.set("status", "Not saved yet");
             return;
         };
-        // The app goes through the same checks as a client does.
-        match self.sys.home.write(0, "Notes", &file, self.base, 0o644, text.as_bytes()) {
+        match self.sys.home.write(&file, self.base, text.as_bytes()) {
             Ok(Ok(v)) => {
                 (self.base, self.saved) = (v, self.edits);
                 cx.set("status", "Saved");
@@ -40,9 +43,9 @@ impl Notes {
             }
             Ok(Err(other)) => {
                 // Goes on in the copy, so nothing is overwritten.
-                cx.set("error", format!("{file} was changed elsewhere, so this text is now {other}."));
+                cx.set("error", format!("The file was changed elsewhere, so this text is now {}.", other.display()));
                 self.base = self.sys.home.read(&other).map_or(0, |r| r.0);
-                self.sys.file = Some(other);
+                self.sys.file = other.to_str().map(Into::into);
                 self.saved = self.edits;
                 self.title(cx);
             }
@@ -54,7 +57,7 @@ impl Notes {
 impl Logic for Notes {
     fn start(&mut self, cx: &mut Cx) {
         let mut text = String::new();
-        if let Some(f) = self.sys.file.clone() {
+        if let Some(f) = self.at() {
             match self.sys.home.read(&f).map(|(v, d)| (v, String::from_utf8(d))) {
                 Ok((v, Ok(t))) if t.len() <= 2 << 20 => (self.base, text) = (v, t),
                 r => {
@@ -62,9 +65,9 @@ impl Logic for Notes {
                     let why = match r {
                         Ok((_, Ok(_))) => "it is too large".into(),
                         Ok(_) => "it is not a text".into(),
-                        Err(e) => e.to_string(),
+                        Err(e) => e,
                     };
-                    cx.set("error", format!("{f} can't be opened: {why}."));
+                    cx.set("error", format!("{} can't be opened: {why}.", f.display()));
                 }
             }
         }
@@ -76,20 +79,22 @@ impl Logic for Notes {
         match func {
             "save" => self.save(cx),
             "saveAs" => {
-                let mut name = args[0].text().trim().trim_start_matches('/').to_string();
+                let mut name = args[0].text().trim().to_string();
                 if name.is_empty() {
                     return;
                 }
                 if !name.rsplit('/').next().unwrap_or_default().contains('.') {
                     name.push_str(".txt");
                 }
-                let dir = self.sys.file.as_deref().and_then(|f| f.rsplit_once('/')).map_or("Documents", |f| f.0);
-                let path = if name.contains('/') { name } else { format!("{dir}/{name}") };
-                if self.sys.home.root.join(&path).exists() {
-                    cx.set("error", format!("{path} exists already."));
+                // Next to where it was, or else with the other documents.
+                let home = self.sys.home.root();
+                let dir = self.at().and_then(|f| Some(f.parent()?.to_path_buf())).or(Some(home.join("Documents")).filter(|d| self.sys.home.is_dir(d))).unwrap_or(home.into());
+                let path = if name.contains('/') { home.join(name) } else { dir.join(name) };
+                if self.sys.home.exists(&path) {
+                    cx.set("error", format!("{} exists already.", path.display()));
                     return;
                 }
-                (self.sys.file, self.base) = (Some(path), 0);
+                (self.sys.file, self.base) = (path.to_str().map(Into::into), 0);
                 self.title(cx);
                 self.save(cx);
             }

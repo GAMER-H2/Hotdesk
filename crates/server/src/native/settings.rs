@@ -6,7 +6,7 @@ use dmfl_sdk::{Cx, Logic, scene::Value};
 use lift::{ClientId, Content, Display, Mode, SoundChange, Storage};
 
 use super::{Ask, ShellState, Sys};
-use crate::{pcs::{Known, PcAsk}, web::Cmd};
+use crate::pcs::{Known, PcAsk};
 
 const STORAGE: [(&str, Storage); 3] = [("memory", Storage::Memory), ("session", Storage::Session), ("keep", Storage::Keep)];
 
@@ -60,11 +60,6 @@ impl Settings {
             let opener = s.desk.clients.iter().find(|c| c.focus == window && s.pcs.iter().any(|p| p.client == c.id)).map(|c| c.id);
             self.pc = opener.or(s.pcs.first().map(|p| p.client));
         }
-        let apps = s.desk.apps.iter().filter(|a| !a.native).map(|a| {
-            Value::map([("id", Value::from(a.id.as_str())), ("name", a.name.as_str().into()), ("size", bytes(a.size).into())])
-        });
-        cx.set("apps", Value::list(apps));
-        cx.set("jobs", Value::list(s.jobs.iter().map(|j| Value::map([("id", Value::from(j.0.as_str())), ("text", j.1.as_str().into())]))));
         let pick = |on: bool, id: Value, name: String| Value::map([("id", id), ("name", name.into()), ("on", on.into())]);
         cx.set("pcs", Value::list(s.pcs.iter().map(|p| pick(Some(p.client) == self.pc, p.client.into(), p.name.clone()))));
         let Some(k) = self.known() else {
@@ -103,21 +98,12 @@ impl Settings {
 }
 
 impl Logic for Settings {
-    fn call(&mut self, cx: &mut Cx, func: &str, args: &[Value], viewer: u32) {
+    fn call(&mut self, cx: &mut Cx, func: &str, args: &[Value], _: u32) {
         let n = args.first().map_or(0.0, Value::num);
         let text = args.first().map(Value::text).unwrap_or_default();
         if func == "pc" {
             self.pc = Some(n as ClientId);
             return self.show(cx);
-        }
-        let id = text.trim().to_string();
-        let named = id.contains('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-        match func {
-            // Folders on the server can only be imported there.
-            "install" if named => return cx.ask(Ask::Apps(viewer, Cmd::Import { what: id })),
-            "install" => return cx.set("hint", "That is no name of an app on Flathub. They look like org.mozilla.firefox."),
-            "remove" => return cx.ask(Ask::Apps(viewer, Cmd::Remove { app: id })),
-            _ => {}
         }
         let Some(k) = self.known() else { return };
         let (look, d) = (k.pc.look.clone(), k.display.clone());

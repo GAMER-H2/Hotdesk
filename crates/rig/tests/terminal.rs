@@ -35,52 +35,45 @@ fn every_terminal_shows_its_prompt() {
     }
 }
 
+/// One desktop for all, but what is in a window is only for its login, and for whoever can use `sudo`.
 #[test]
-fn an_admins_terminal_is_closed_to_others() {
+fn a_window_is_closed_to_other_logins() {
     let dir = folder();
     let s = Server::new(dir.path());
     let mut a = Pc::new(&s, "Desk PC", (1280, 720));
     let mut b = Pc::new(&s, "Laptop", (1280, 720));
     a.live();
     b.live();
-    s.run(&["admin", &s.code("Desk PC")]);
+    s.run(&["link", &s.code("Laptop"), KIM]);
     pause(1500);
-    a.live();
+    b.live();
+    let wrote = |who: &str, f: &str| std::fs::read_to_string(home(who).join(f)).unwrap_or_default();
     a.launch("terminal");
-    a.wait_window("Terminal (admin)");
+    a.wait_window("Terminal");
     pause(800);
-    let wrote = |f: &str| s.home().join(f).exists().then_some(());
-    say(&mut a, "Terminal", "echo x > one\n");
-    until("what the admin typed", || wrote("one"));
+    say(&mut a, "Terminal", "id -un > one; id > Documents/groups\n");
+    until("what it wrote", || (wrote(ALEX, "one") == "rig-alex\n").then_some(()));
+    assert!(until("its groups", || Some(wrote(ALEX, "Documents/groups")).filter(|g| !g.is_empty())).contains("wheel"));
     b.with_key(125, 106);
-    b.wait_window("Terminal (admin)");
+    b.wait_window("Terminal");
     pause(500);
     b.shot("terminal-locked");
     say(&mut b, "Terminal", "echo x > two\n");
     pause(1000);
-    assert!(wrote("two").is_none(), "only admins can type here");
-    // Another admin can, and one that is none any more can't.
-    s.run(&["admin", &s.code("Laptop")]);
-    s.run(&["admin", &s.code("Desk PC"), "off"]);
+    assert!(wrote(ALEX, "two").is_empty() && wrote(KIM, "two").is_empty(), "it is someone else's");
+    // Their own has their own files and rights.
+    b.with_key(125, 106);
+    b.launch("terminal");
     pause(1500);
-    a.live();
-    b.live();
-    pause(500);
-    b.shot("terminal-admin");
-    say(&mut b, "Terminal", "echo x > three\n");
-    until("what the other admin typed", || wrote("three"));
-    say(&mut a, "Terminal", "echo x > four\n");
-    pause(1000);
-    assert!(wrote("four").is_none(), "it is no admin any more");
-    // Its next terminal is an ordinary one, for everyone.
-    b.with_key(56, 62);
-    until("it to close", || a.window("Terminal").is_none().then_some(()));
-    a.launch("terminal");
-    a.wait_window("Terminal");
+    say(&mut b, "Terminal", "id -un > three; cat /home/rig-alex/one > stolen; groups > groups\n");
+    until("what the other one wrote", || (wrote(KIM, "three") == "rig-kim\n" && !wrote(KIM, "groups").is_empty()).then_some(()));
+    assert!(wrote(KIM, "stolen").is_empty() && !wrote(KIM, "groups").contains("wheel"));
+    // Whoever can use `sudo` can get at everything anyway.
+    a.with_key(125, 106);
     pause(800);
-    b.wait_window("Terminal");
-    say(&mut b, "Terminal", "echo x > five\n");
-    until("what the other PC typed", || wrote("five"));
+    a.shot("terminal-of-kim");
+    say(&mut a, "Terminal", "id -un > four\n");
+    until("what an admin typed", || (wrote(KIM, "four") == "rig-kim\n").then_some(()));
 }
 
 #[test]

@@ -1,294 +1,222 @@
-//! The shared home folder. Files are ordinary files on the server. A change is checked against the version it was made
-//! from, and what it replaces is kept for a while.
+//! Files, as the apps of the server itself see them: everything here, with the rights of the login that opened the app.
 
 use std::{
-    collections::HashMap,
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
-    sync::Mutex,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
 };
 
-use lift::{ClientId, DocRequest, DocStat, Failure, Response};
+use lift::Login;
 
-/// Older versions kept of each file.
-const KEEP: usize = 20;
-/// Largest document that clients can write.
+use crate::logins::As;
+
+/// Largest text that is saved.
 const MAX: usize = 60 << 20;
 
 pub struct Home {
-    pub root: PathBuf,
-    versions: PathBuf,
-    locks: Mutex<HashMap<PathBuf, ClientId>>,
-    /// Writes happen one at a time, so checking a version and replacing it can't be torn apart.
-    writing: Mutex<()>,
+    pub login: Login,
 }
 
-type Res<T> = Result<T, Failure>;
+/// A line of a list.
+pub struct Item {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+    /// Seconds since 1970.
+    pub modified: i64,
+}
 
-fn fail(e: std::io::Error) -> Failure {
+/// Why something didn't work, in words.
+type Res<T> = Result<T, String>;
+
+fn say(e: std::io::Error) -> String {
     match e.kind() {
-        std::io::ErrorKind::NotFound => Failure::NotFound,
-        std::io::ErrorKind::AlreadyExists => Failure::Exists,
-        std::io::ErrorKind::DirectoryNotEmpty => Failure::NotEmpty,
-        std::io::ErrorKind::PermissionDenied => Failure::Denied,
-        _ => Failure::Other(e.to_string()),
+        std::io::ErrorKind::NotFound => "not found".into(),
+        std::io::ErrorKind::AlreadyExists => "exists already".into(),
+        std::io::ErrorKind::DirectoryNotEmpty => "not empty".into(),
+        std::io::ErrorKind::PermissionDenied => "this login may not do that".into(),
+        std::io::ErrorKind::CrossesDevices => "it is on another drive than the trash. Delete it in a terminal".into(),
+        _ => e.to_string(),
     }
 }
 
 /// Changes whenever the contents do. Never 0, which means a new file.
 fn version(m: &fs::Metadata) -> u64 {
-    let mut h = blake3::Hasher::new();
-    for n in [m.mtime(), m.mtime_nsec(), m.len() as i64, m.ino() as i64] {
-        h.update(&n.to_le_bytes());
-    }
-    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap()) | 1
+    let all: Vec<u8> = [m.mtime(), m.mtime_nsec(), m.len() as i64, m.ino() as i64].iter().flat_map(|n| n.to_le_bytes()).collect();
+    u64::from_le_bytes(lift::Hash::of(&all).0[..8].try_into().unwrap()) | 1
 }
 
-fn stat(name: String, m: &fs::Metadata) -> DocStat {
-    DocStat { name, dir: m.is_dir(), size: m.len(), modified: m.mtime(), mode: m.mode() & 0o777, version: version(m) }
+/// The first name like this that is free.
+fn free(mut name: impl FnMut(usize) -> PathBuf) -> PathBuf {
+    (1..).map(&mut name).find(|p| fs::symlink_metadata(p).is_err()).unwrap()
 }
 
 impl Home {
-    pub fn open(root: PathBuf, versions: PathBuf) -> std::io::Result<Self> {
-        for d in ["", "Documents", "Downloads", "Pictures"] {
-            fs::create_dir_all(root.join(d))?;
-        }
-        fs::create_dir_all(&versions)?;
-        Ok(Self { root: root.canonicalize()?, versions, locks: Mutex::default(), writing: Mutex::default() })
+    pub fn root(&self) -> &Path {
+        Path::new(&self.login.home)
     }
 
-    /// A path inside of the home folder, whatever links there are on the way.
-    fn path(&self, p: &str) -> Res<PathBuf> {
-        let rel = Path::new(p);
-        if p.contains('\0') || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-            return Err(Failure::Denied);
-        }
-        let Some(name) = rel.file_name() else { return Ok(self.root.clone()) };
-        let dir = self.root.join(rel.parent().unwrap_or(Path::new(""))).canonicalize().map_err(fail)?;
-        if !dir.starts_with(&self.root) {
-            return Err(Failure::Denied);
-        }
-        let at = dir.join(name);
-        // A link may lead to another place inside, but not outside.
-        match at.canonicalize() {
-            Ok(real) if !real.starts_with(&self.root) => Err(Failure::Denied),
-            Ok(real) => Ok(real),
-            Err(_) => Ok(at),
-        }
+    fn trash(&self) -> PathBuf {
+        self.root().join(".local/share/Trash")
     }
 
-    pub fn list(&self, p: &str) -> Res<Vec<DocStat>> {
-        let mut v: Vec<_> = fs::read_dir(self.path(p)?)
-            .map_err(fail)?
-            .flatten()
-            .filter_map(|e| Some(stat(e.file_name().into_string().ok()?, &fs::metadata(e.path()).ok()?)))
-            .filter(|s| !s.name.starts_with(".hotdesk-"))
-            .collect();
+    pub fn list(&self, p: &Path) -> Res<Vec<Item>> {
+        let _them = As::new(&self.login);
+        let item = |e: fs::DirEntry| {
+            // Links that lead nowhere are files too.
+            let m = fs::metadata(e.path()).or_else(|_| e.metadata()).ok()?;
+            Some(Item { name: e.file_name().into_string().ok()?, dir: m.is_dir(), size: m.len(), modified: m.mtime() })
+        };
+        let mut v: Vec<_> = fs::read_dir(p).map_err(say)?.flatten().filter_map(item).collect();
         v.sort_by_cached_key(|s| (!s.dir, s.name.to_lowercase()));
         Ok(v)
     }
 
-    pub fn read(&self, p: &str) -> Res<(u64, Vec<u8>)> {
-        let at = self.path(p)?;
+    pub fn is_dir(&self, p: &Path) -> bool {
+        let _them = As::new(&self.login);
+        p.is_dir()
+    }
+
+    pub fn exists(&self, p: &Path) -> bool {
+        let _them = As::new(&self.login);
+        fs::symlink_metadata(p).is_ok()
+    }
+
+    /// Contents, and their version.
+    pub fn read(&self, p: &Path) -> Res<(u64, Vec<u8>)> {
+        let _them = As::new(&self.login);
         // Read again if it changed on the way.
         for _ in 0..5 {
-            let before = version(&fs::metadata(&at).map_err(fail)?);
-            let data = fs::read(&at).map_err(fail)?;
-            if version(&fs::metadata(&at).map_err(fail)?) == before {
-                return Ok((before, data));
+            let m = fs::metadata(p).map_err(say)?;
+            if !m.is_file() || m.len() > MAX as u64 {
+                return Err(if m.is_file() { "it is too large" } else { "it is no file" }.into());
+            }
+            let data = fs::read(p).map_err(say)?;
+            if version(&fs::metadata(p).map_err(say)?) == version(&m) {
+                return Ok((version(&m), data));
             }
         }
-        Err(Failure::Other("it keeps changing".into()))
+        Err("it keeps changing".into())
     }
 
-    fn free(&self, at: &Path, by: ClientId) -> Res<()> {
-        match self.locks.lock().unwrap().get(at) {
-            Some(c) if *c != by => Err(Failure::Busy("another PC".into())),
-            _ => Ok(()),
-        }
-    }
-
-    /// Replaces a file. If it isn't the version the change was made from, both are kept, and the name of the new one
-    /// is returned.
-    pub fn write(&self, by: ClientId, who: &str, p: &str, base: u64, mode: u32, data: &[u8]) -> Res<Result<u64, String>> {
-        if data.len() > MAX {
-            return Err(Failure::Other("too large".into()));
-        }
-        let at = self.path(p)?;
-        self.free(&at, by)?;
-        let _one = self.writing.lock().unwrap();
+    /// Replaces a file. If it isn't the version the change was made from, both are kept, and the path of the new one is
+    /// returned.
+    pub fn write(&self, p: &Path, base: u64, data: &[u8]) -> Res<Result<u64, PathBuf>> {
+        let _them = As::new(&self.login);
+        // Goes to where a link leads.
+        let at = fs::canonicalize(p).unwrap_or(p.into());
         let now = fs::metadata(&at).ok();
-        if now.as_ref().is_some_and(|m| m.is_dir()) {
-            return Err(Failure::Exists);
-        }
-        let clash = now.as_ref().is_some_and(|m| version(m) != base) || now.is_none() && base != 0;
-        if !clash || now.is_none() {
-            if now.is_some() {
-                self.keep(&at)?;
+        match &now {
+            Some(m) if version(m) != base => {
+                let (stem, ext) = (p.file_stem().unwrap_or_default().to_string_lossy(), p.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())));
+                let time = chrono::Local::now().format("%Y-%m-%d %H.%M.%S");
+                let to = free(|n| p.with_file_name(if n == 1 { format!("{stem} ({time}){ext}") } else { format!("{stem} ({time}, {n}){ext}") }));
+                self.put(&to, None, data).map_err(say)?;
+                Ok(Err(to))
             }
-            return put(&at, mode, data).map(Ok).map_err(fail);
+            m => self.put(&at, m.as_ref(), data).map(Ok).map_err(say),
         }
-        let (stem, ext) = match p.rsplit_once('.') {
-            Some((s, e)) if !e.contains('/') && !s.is_empty() && !s.ends_with('/') => (s, format!(".{e}")),
-            _ => (p, String::new()),
+    }
+
+    /// Writes a file so that after a power cut either the old or the new one is there, whole.
+    fn put(&self, at: &Path, old: Option<&fs::Metadata>, data: &[u8]) -> std::io::Result<u64> {
+        let tmp = at.with_file_name(format!(".hotdesk-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let mode = old.map_or(0o644, |m| m.mode() & 0o777);
+        let whole = || {
+            let mut f = fs::File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(data)?;
+            f.set_permissions(PermissionsExt::from_mode(mode))?;
+            f.sync_all()?;
+            fs::rename(&tmp, at)
         };
-        let who = who.replace('/', "-");
-        let time = chrono::Local::now().format("%Y-%m-%d %H.%M.%S");
-        let name = (1..)
-            .map(|n| if n == 1 { format!("{stem} ({who}, {time}){ext}") } else { format!("{stem} ({who}, {time}, {n}){ext}") })
-            .find(|n| self.path(n).is_ok_and(|p| !p.exists()))
-            .unwrap();
-        put(&self.path(&name)?, mode, data).map_err(fail)?;
-        Ok(Err(name))
-    }
-
-    /// Puts what is there now with its older versions.
-    fn keep(&self, at: &Path) -> Res<()> {
-        let rel = at.strip_prefix(&self.root).map_err(|_| Failure::Denied)?;
-        if rel.as_os_str().is_empty() {
-            return Err(Failure::Denied);
+        // A file of someone else stays theirs.
+        if old.is_some_and(|m| m.uid() != self.login.uid) || whole().is_err() {
+            let _ = fs::remove_file(&tmp);
+            let mut f = fs::File::options().write(true).create(true).truncate(true).open(at)?;
+            f.write_all(data)?;
+            f.sync_all()?;
         }
-        let dir = self.versions.join(rel);
-        // A file that has the name of an older folder, or the other way round, still finds its place.
-        fs::create_dir_all(&dir).map_err(fail)?;
-        let time = chrono::Local::now().format("%Y-%m-%d %H.%M.%S%.6f").to_string();
-        let to = dir.join(format!("@{time}"));
-        if at.is_dir() { fs::rename(at, to) } else { fs::hard_link(at, &to).or_else(|_| fs::copy(at, &to).map(drop)) }.map_err(fail)?;
-        let mut old: Vec<_> = fs::read_dir(&dir).map_err(fail)?.flatten().filter(|e| e.file_name().as_encoded_bytes().starts_with(b"@")).map(|e| e.path()).collect();
-        old.sort();
-        for p in &old[..old.len().saturating_sub(KEEP)] {
-            let _ = if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
+        Ok(version(&fs::metadata(at)?))
+    }
+
+    /// Moves something to the trash, or deletes it if it is there already.
+    pub fn remove(&self, p: &Path) -> Res<()> {
+        let _them = As::new(&self.login);
+        let trash = self.trash();
+        if p.starts_with(&trash) {
+            return if fs::symlink_metadata(p).map_err(say)?.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) }.map_err(say);
         }
-        Ok(())
-    }
-
-    pub fn remove(&self, by: ClientId, p: &str) -> Res<()> {
-        let at = self.path(p)?;
-        self.free(&at, by)?;
-        let _one = self.writing.lock().unwrap();
-        let m = fs::metadata(&at).map_err(fail)?;
-        self.keep(&at)?;
-        if !m.is_dir() {
-            fs::remove_file(&at).map_err(fail)?;
+        if p == Path::new("/") || self.root().starts_with(p) {
+            return Err("this folder is needed".into());
         }
-        Ok(())
-    }
-
-    pub fn rename(&self, by: ClientId, from: &str, to: &str) -> Res<()> {
-        let (a, b) = (self.path(from)?, self.path(to)?);
-        if a == self.root || b == self.root {
-            return Err(Failure::Denied);
+        // As every other program does it, see the trash specification of freedesktop.org.
+        let (files, info) = (trash.join("files"), trash.join("info"));
+        for d in [&files, &info] {
+            fs::create_dir_all(d).map_err(say)?;
         }
-        self.free(&a, by)?;
-        self.free(&b, by)?;
-        let _one = self.writing.lock().unwrap();
-        if b.is_file() && a.is_file() {
-            // Programs save by writing a new file and renaming it over the old one.
-            self.keep(&b)?;
-        } else if b.exists() {
-            return Err(Failure::Exists);
+        let name = p.file_name().ok_or("this folder is needed")?.to_string_lossy().into_owned();
+        let to = free(|n| files.join(if n == 1 { name.clone() } else { format!("{name}.{n}") }));
+        let safe = |b: u8| b.is_ascii_alphanumeric() || b"/._-~".contains(&b);
+        let path: String = p.as_os_str().as_encoded_bytes().iter().map(|b| if safe(*b) { (*b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let about = info.join(format!("{}.trashinfo", to.file_name().unwrap().to_string_lossy()));
+        fs::write(&about, format!("[Trash Info]\nPath={path}\nDeletionDate={}\n", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"))).map_err(say)?;
+        fs::rename(p, to).map_err(|e| {
+            let _ = fs::remove_file(&about);
+            say(e)
+        })
+    }
+
+    pub fn rename(&self, from: &Path, to: &Path) -> Res<()> {
+        if self.exists(to) {
+            return Err("exists already".into());
         }
-        fs::rename(a, b).map_err(fail)
+        let _them = As::new(&self.login);
+        fs::rename(from, to).map_err(say)
     }
 
-    pub fn make_dir(&self, p: &str) -> Res<()> {
-        fs::create_dir(self.path(p)?).map_err(fail)
+    pub fn make_dir(&self, p: &Path) -> Res<()> {
+        let _them = As::new(&self.login);
+        fs::create_dir(p).map_err(say)
     }
-
-    /// A client is gone, and so are its locks.
-    pub fn left(&self, by: ClientId) {
-        self.locks.lock().unwrap().retain(|_, c| *c != by);
-    }
-
-    pub fn answer(&self, by: ClientId, who: &str, r: DocRequest) -> Response {
-        let done = |r: Res<()>| r.map(|_| Response::Ok);
-        let r = match r {
-            DocRequest::Stat(p) => self.path(&p).and_then(|at| {
-                let name = p.rsplit('/').next().unwrap_or_default().to_string();
-                Ok(Response::Stat(stat(name, &fs::metadata(at).map_err(fail)?)))
-            }),
-            DocRequest::List(p) => self.list(&p).map(Response::List),
-            DocRequest::Read { path, have } => self.path(&path).and_then(|at| {
-                if have.is_some() && fs::metadata(&at).ok().map(|m| version(&m)) == have {
-                    return Ok(Response::Unchanged);
-                }
-                self.read(&path).map(|(version, data)| Response::File { version, data })
-            }),
-            DocRequest::Lock { path } => self.path(&path).and_then(|at| {
-                self.free(&at, by)?;
-                self.locks.lock().unwrap().insert(at, by);
-                Ok(Response::Ok)
-            }),
-            DocRequest::Unlock { path } => self.path(&path).map(|at| {
-                let mut l = self.locks.lock().unwrap();
-                if l.get(&at) == Some(&by) {
-                    l.remove(&at);
-                }
-                Response::Ok
-            }),
-            DocRequest::Write { path, base, mode, data } => self.write(by, who, &path, base, mode, &data).map(|r| match r {
-                Ok(v) => Response::Version(v),
-                Err(path) => Response::Conflict { path },
-            }),
-            DocRequest::MakeDir(p) => done(self.make_dir(&p)),
-            DocRequest::Remove(p) => done(self.remove(by, &p)),
-            DocRequest::Rename { from, to } => done(self.rename(by, &from, &to)),
-        };
-        r.unwrap_or_else(Response::Error)
-    }
-}
-
-/// Writes a file so that after a power cut either the old or the new one is there, whole.
-fn put(at: &Path, mode: u32, data: &[u8]) -> std::io::Result<u64> {
-    let dir = at.parent().expect("never the root");
-    let tmp = dir.join(format!(".hotdesk-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(data)?;
-    f.set_permissions(PermissionsExt::from_mode(mode & 0o777 | 0o600))?;
-    f.sync_all()?;
-    fs::rename(&tmp, at)?;
-    fs::File::open(dir)?.sync_all()?;
-    Ok(version(&fs::metadata(at)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn two_writers_both_keep_their_work() {
-        let t = tempfile::tempdir().unwrap();
-        let h = Home::open(t.path().join("home"), t.path().join("versions")).unwrap();
-        let v1 = h.write(1, "A", "Documents/x.txt", 0, 0o644, b"one").unwrap().unwrap();
-        let v2 = h.write(1, "A", "Documents/x.txt", v1, 0o644, b"two").unwrap().unwrap();
-        // Another client still has the first version.
-        let other = h.write(2, "Laptop", "Documents/x.txt", v1, 0o644, b"three").unwrap().unwrap_err();
-        assert!(other.starts_with("Documents/x (Laptop") && other.ends_with(".txt"));
-        assert_eq!(h.read("Documents/x.txt").unwrap(), (v2, b"two".to_vec()));
-        assert_eq!(h.read(&other).unwrap().1, b"three");
-        assert_eq!(fs::read_dir(t.path().join("versions/Documents/x.txt")).unwrap().count(), 1);
-        // One writer at a time.
-        assert!(matches!(h.answer(1, "A", DocRequest::Lock { path: "Documents/x.txt".into() }), Response::Ok));
-        assert!(matches!(h.write(2, "B", "Documents/x.txt", v2, 0o644, b"four"), Err(Failure::Busy(_))));
-        h.left(1);
-        assert!(h.write(2, "B", "Documents/x.txt", v2, 0o644, b"four").unwrap().is_ok());
-        h.remove(2, "Documents").unwrap();
-        assert!(h.list("Documents").is_err());
+    fn home(at: &Path) -> Home {
+        Home { login: Login { name: "kim".into(), uid: rustix::process::getuid().as_raw(), gid: rustix::process::getgid().as_raw(), home: at.to_str().unwrap().into(), shell: String::new() } }
     }
 
     #[test]
-    fn nothing_outside_can_be_reached() {
+    fn two_writers_both_keep_their_work() {
         let t = tempfile::tempdir().unwrap();
-        fs::write(t.path().join("secret"), "x").unwrap();
-        let h = Home::open(t.path().join("home"), t.path().join("versions")).unwrap();
-        std::os::unix::fs::symlink(t.path(), h.root.join("out")).unwrap();
-        std::os::unix::fs::symlink(t.path().join("secret"), h.root.join("s")).unwrap();
-        for p in ["../secret", "/etc/passwd", "out/secret", "s", "Documents/../../secret", "./x"] {
-            assert_eq!(h.read(p).unwrap_err(), Failure::Denied, "{p}");
+        let (h, at) = (home(t.path()), t.path().join("x.txt"));
+        let v1 = h.write(&at, 0, b"one").unwrap().unwrap();
+        let v2 = h.write(&at, v1, b"two").unwrap().unwrap();
+        // Another program still has the first version.
+        let other = h.write(&at, v1, b"three").unwrap().unwrap_err();
+        let name = other.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("x (") && name.ends_with(").txt"));
+        assert_eq!((h.read(&at).unwrap(), h.read(&other).unwrap().1), ((v2, b"two".to_vec()), b"three".to_vec()));
+    }
+
+    #[test]
+    fn the_trash_keeps_everything_once() {
+        let t = tempfile::tempdir().unwrap();
+        let h = home(t.path());
+        for n in ["one", "two"] {
+            h.write(&t.path().join("a b.txt"), 0, n.as_bytes()).unwrap().unwrap();
+            h.remove(&t.path().join("a b.txt")).unwrap();
         }
-        assert!(h.write(1, "A", "out/new", 0, 0o644, b"x").is_err());
-        assert_eq!(h.remove(1, ""), Err(Failure::Denied));
+        let files = t.path().join(".local/share/Trash/files");
+        assert_eq!(h.list(&files).unwrap().len(), 2);
+        assert_eq!(fs::read(files.join("a b.txt.2")).unwrap(), b"two");
+        let about = fs::read_to_string(t.path().join(".local/share/Trash/info/a b.txt.trashinfo")).unwrap();
+        assert!(about.contains("/a%20b.txt\n"), "{about}");
+        h.remove(&files.join("a b.txt")).unwrap();
+        assert_eq!(h.list(&files).unwrap().len(), 1);
+        assert!(h.remove(t.path()).is_err() && h.remove(Path::new("/")).is_err());
     }
 }

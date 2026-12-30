@@ -2,11 +2,11 @@
 //! are read.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
@@ -14,8 +14,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use fuser::*;
-use hotdesk_store::{Kind, Manifest, Piece};
-use lift::Hash;
+use hotdesk_store::{Entry, Kind, Manifest, Piece};
+use lift::{Hash, Moment};
 use tokio::runtime::Handle;
 
 use crate::cache::{Blob, Cache};
@@ -23,51 +23,71 @@ use crate::cache::{Blob, Cache};
 /// Nothing here ever changes.
 const TTL: Duration = Duration::from_secs(86400);
 
-struct Node {
-    parent: u64,
-    kind: Kind,
-    /// Names and numbers, in the order of the manifest.
-    children: Vec<(String, u64)>,
+/// The files of the server, by their place in its list plus two. The root is not in the list.
+pub struct Tree {
+    list: Arc<Manifest>,
+    /// The folder that each is in, and for folders, what is in them, sorted by name.
+    parents: Vec<u32>,
+    children: HashMap<u32, Vec<u32>>,
 }
 
-/// The files of a release, or of its runtime.
-pub struct Tree {
-    nodes: Vec<Node>,
-    names: HashMap<(u64, String), u64>,
+const ROOT: u32 = 1;
+
+fn name(e: &Entry) -> &str {
+    e.path.rsplit_once('/').map_or(&e.path, |p| p.1)
 }
 
 impl Tree {
-    pub fn new(m: &Manifest) -> Self {
-        let root = Node { parent: 1, kind: Kind::Dir { mode: 0o755 }, children: vec![] };
-        let mut t = Self { nodes: vec![root], names: HashMap::new() };
-        let mut dirs = HashMap::from([("", 1)]);
-        for e in &m.entries {
-            let (dir, name) = e.path.rsplit_once('/').unwrap_or(("", &e.path));
-            let (parent, ino) = (dirs[dir], t.nodes.len() as u64 + 1);
-            t.nodes.push(Node { parent, kind: e.kind.clone(), children: vec![] });
-            t.nodes[parent as usize - 1].children.push((name.into(), ino));
-            t.names.insert((parent, name.into()), ino);
+    pub fn new(list: Arc<Manifest>) -> Self {
+        let mut t = Self { parents: Vec::with_capacity(list.entries.len()), children: HashMap::from([(ROOT, vec![])]), list: list.clone() };
+        // The list goes down into each folder before it goes on, so these are the ones above the current place.
+        let mut above: Vec<(&str, u32)> = vec![("", ROOT)];
+        for (i, e) in list.entries.iter().enumerate() {
+            let dir = e.path.rsplit_once('/').map_or("", |p| p.0);
+            while above.last().is_some_and(|a| a.0 != dir) {
+                above.pop();
+            }
+            let (parent, me) = (above.last().map_or(ROOT, |a| a.1), i as u32 + 2);
+            t.parents.push(parent);
+            t.children.entry(parent).or_default().push(me);
             if let Kind::Dir { .. } = e.kind {
-                dirs.insert(&e.path, ino);
+                above.push((&e.path, me));
+                t.children.insert(me, vec![]);
             }
         }
         t
     }
 
-    fn node(&self, ino: INodeNo) -> Option<&Node> {
-        self.nodes.get(ino.0.checked_sub(1)? as usize)
+    fn entry(&self, ino: u32) -> Option<&Entry> {
+        self.list.entries.get(ino.checked_sub(2)? as usize)
     }
 
-    fn attr(&self, ino: u64) -> FileAttr {
-        let n = &self.nodes[ino as usize - 1];
-        let (kind, perm, size) = match &n.kind {
-            Kind::Dir { mode } => (FileType::Directory, *mode, 0),
-            Kind::File { mode, size, .. } => (FileType::RegularFile, *mode, *size),
-            Kind::Link { to } => (FileType::Symlink, 0o777, to.len() as u64),
+    fn pieces(&self, ino: INodeNo) -> Option<&[Piece]> {
+        if let Kind::File { pieces, .. } = &self.entry(ino.0 as u32)?.kind { Some(pieces) } else { None }
+    }
+
+    fn child(&self, dir: u64, n: &str) -> Option<u32> {
+        let all = self.children.get(&(dir as u32))?;
+        let i = all.binary_search_by(|c| self.entry(*c).map_or("", name).cmp(n)).ok()?;
+        Some(all[i])
+    }
+
+    fn attr(&self, ino: u32) -> Option<FileAttr> {
+        let (kind, perm, size, time) = match self.entry(ino) {
+            None if ino == ROOT => (FileType::Directory, 0o755, 0, Moment::default()),
+            None => return None,
+            Some(e) => {
+                let (kind, perm, size) = match &e.kind {
+                    Kind::Dir { mode } => (FileType::Directory, *mode, 0),
+                    Kind::File { mode, size, .. } => (FileType::RegularFile, *mode, *size),
+                    Kind::Link { to } => (FileType::Symlink, 0o777, to.len() as u64),
+                };
+                (kind, perm, size, e.time)
+            }
         };
-        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        FileAttr {
-            ino: INodeNo(ino),
+        let time = SystemTime::UNIX_EPOCH + Duration::new(time.0.max(0) as u64, time.1);
+        Some(FileAttr {
+            ino: INodeNo(ino as u64),
             size,
             blocks: size.div_ceil(512),
             atime: time,
@@ -83,37 +103,44 @@ impl Tree {
             rdev: 0,
             blksize: 4096,
             flags: 0,
-        }
+        })
     }
 }
 
-/// The order in which a launch first touched its chunks.
+/// The chunks that a run has read, in the order it needed them.
 #[derive(Default)]
-pub struct Trace {
-    pub on: AtomicBool,
-    seen: Mutex<(std::collections::HashSet<Hash>, Vec<Hash>)>,
-}
+pub struct Trace(Mutex<(HashSet<Hash>, Vec<Hash>)>);
+
+/// More than any app needs to start.
+const TRACE: usize = 40_000;
 
 impl Trace {
     fn add(&self, pieces: &[Piece]) {
-        if self.on.load(Ordering::Relaxed) {
-            let mut s = self.seen.lock().unwrap();
-            for p in pieces {
-                if s.0.insert(p.hash) {
-                    s.1.push(p.hash);
-                }
+        let mut s = self.0.lock().unwrap();
+        for p in pieces {
+            if s.1.len() < TRACE && s.0.insert(p.hash) {
+                s.1.push(p.hash);
             }
         }
     }
 
-    pub fn start(&self) {
-        *self.seen.lock().unwrap() = Default::default();
-        self.on.store(true, Ordering::Relaxed);
+    pub fn read(&self) -> Vec<Hash> {
+        self.0.lock().unwrap().1.clone()
     }
+}
 
-    pub fn stop(&self) -> Vec<Hash> {
-        self.on.store(false, Ordering::Relaxed);
-        std::mem::take(&mut *self.seen.lock().unwrap()).1
+/// Everyone who wants to know what is read. Runs that go on at the same time can't be told apart, but then the next
+/// start only gets a little more than it needs.
+#[derive(Default)]
+struct Traces(Mutex<Vec<Weak<Trace>>>);
+
+impl Traces {
+    fn add(&self, pieces: &[Piece]) {
+        let mut all = self.0.lock().unwrap();
+        all.retain(|t| t.upgrade().is_some_and(|t| {
+            t.add(pieces);
+            true
+        }));
     }
 }
 
@@ -140,7 +167,7 @@ struct Fs {
     next: AtomicU64,
     /// Whether the kernel may read complete files by itself.
     direct: AtomicBool,
-    trace: Arc<Trace>,
+    traces: Arc<Traces>,
 }
 
 impl Filesystem for Fs {
@@ -155,22 +182,22 @@ impl Filesystem for Fs {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let ino = name.to_str().and_then(|n| self.tree.names.get(&(parent.0, n.into())));
-        match ino {
-            Some(i) => reply.entry(&TTL, &self.tree.attr(*i), Generation(0)),
-            None => reply.error(Errno::ENOENT),
+        match name.to_str().and_then(|n| self.tree.child(parent.0, n)).and_then(|i| self.tree.attr(i)) {
+            Some(a) => reply.entry(&TTL, &a, Generation(0)),
+            // Programs look for the same missing files again and again.
+            None => reply.entry(&TTL, &FileAttr { ino: INodeNo(0), ..self.tree.attr(ROOT).expect("always there") }, Generation(0)),
         }
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.tree.node(ino) {
-            Some(_) => reply.attr(&TTL, &self.tree.attr(ino.0)),
+        match self.tree.attr(ino.0 as u32) {
+            Some(a) => reply.attr(&TTL, &a),
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.tree.node(ino).map(|n| &n.kind) {
+        match self.tree.entry(ino.0 as u32).map(|n| &n.kind) {
             Some(Kind::Link { to }) => reply.data(to.as_bytes()),
             _ => reply.error(Errno::EINVAL),
         }
@@ -181,16 +208,18 @@ impl Filesystem for Fs {
     }
 
     fn readdir(&self, _: &Request, ino: INodeNo, _: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        let Some(n) = self.tree.node(ino) else { return reply.error(Errno::ENOENT) };
-        let dots = [(".", ino.0), ("..", n.parent)].into_iter();
-        let all = dots.chain(n.children.iter().map(|c| (c.0.as_str(), c.1)));
+        let me = ino.0 as u32;
+        let Some(all) = self.tree.children.get(&me) else { return reply.error(Errno::ENOTDIR) };
+        let up = self.tree.parents.get((me as usize).wrapping_sub(2)).copied().unwrap_or(ROOT);
+        let dots = [(".", me), ("..", up)].into_iter();
+        let all = dots.chain(all.iter().map(|c| (self.tree.entry(*c).map_or("", name), *c)));
         for (i, (name, ino)) in all.enumerate().skip(offset as usize) {
-            let kind = match self.tree.nodes[ino as usize - 1].kind {
-                Kind::Dir { .. } => FileType::Directory,
-                Kind::File { .. } => FileType::RegularFile,
-                Kind::Link { .. } => FileType::Symlink,
+            let kind = match self.tree.entry(ino).map(|e| &e.kind) {
+                None | Some(Kind::Dir { .. }) => FileType::Directory,
+                Some(Kind::File { .. }) => FileType::RegularFile,
+                Some(Kind::Link { .. }) => FileType::Symlink,
             };
-            if reply.add(INodeNo(ino), i as u64 + 1, kind, name) {
+            if reply.add(INodeNo(ino as u64), i as u64 + 1, kind, name) {
                 break;
             }
         }
@@ -198,7 +227,7 @@ impl Filesystem for Fs {
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
-        let Some(Kind::File { pieces, .. }) = self.tree.node(ino).map(|n| &n.kind) else { return reply.error(Errno::EISDIR) };
+        let Some(pieces) = self.tree.pieces(ino) else { return reply.error(Errno::EISDIR) };
         if flags.acc_mode() != OpenAccMode::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
@@ -229,7 +258,7 @@ impl Filesystem for Fs {
         match backing {
             Some(b) => {
                 // These reads won't be seen, so all of the file counts.
-                self.trace.add(pieces);
+                self.traces.add(pieces);
                 reply.opened_passthrough(FileHandle(fh), FopenFlags::empty(), &b);
             }
             None => reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE),
@@ -239,8 +268,8 @@ impl Filesystem for Fs {
     fn read(&self, _: &Request, ino: INodeNo, fh: FileHandle, offset: u64, size: u32, _: OpenFlags, _: Option<LockOwner>, reply: ReplyData) {
         let Some(blob) = self.open.lock().unwrap().get(&fh.0).map(|o| o.blob.clone()) else { return reply.error(Errno::EBADF) };
         let span = blob.span(offset, size as usize);
-        if let Some(Kind::File { pieces, .. }) = self.tree.node(ino).map(|n| &n.kind) {
-            self.trace.add(&pieces[span.clone()]);
+        if let Some(pieces) = self.tree.pieces(ino) {
+            self.traces.add(&pieces[span.clone()]);
         }
         let answer = |r: std::io::Result<Vec<u8>>, reply: ReplyData| match r {
             Ok(b) => reply.data(&b),
@@ -272,35 +301,66 @@ impl Filesystem for Fs {
     }
 
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        reply.statfs(1 << 20, 0, 0, self.tree.nodes.len() as u64, 0, 4096, 255, 4096);
+        reply.statfs(1 << 20, 0, 0, self.tree.list.entries.len() as u64, 0, 4096, 255, 4096);
     }
 }
 
 pub struct Mount {
-    pub trace: Arc<Trace>,
+    pub list: Arc<Manifest>,
+    traces: Arc<Traces>,
     _session: BackgroundSession,
 }
 
+impl Mount {
+    /// From now on, for as long as someone has it.
+    pub fn trace(&self) -> Arc<Trace> {
+        let t = Arc::new(Trace::default());
+        self.traces.0.lock().unwrap().push(Arc::downgrade(&t));
+        t
+    }
+}
+
 /// Unmounts when it is dropped.
-pub fn mount(m: &Manifest, at: &Path, cache: Arc<Cache>, rt: Handle) -> Result<Mount> {
-    let trace = Arc::new(Trace::default());
-    let fs = Fs { tree: Arc::new(Tree::new(m)), cache, rt, open: Mutex::default(), ways: Mutex::default(), next: 1.into(), direct: false.into(), trace: trace.clone() };
+pub fn mount(list: Arc<Manifest>, at: &Path, cache: Arc<Cache>, rt: Handle) -> Result<Mount> {
+    let traces = Arc::new(Traces::default());
+    let fs = Fs { tree: Arc::new(Tree::new(list.clone())), cache, rt, open: Mutex::default(), ways: Mutex::default(), next: 1.into(), direct: false.into(), traces: traces.clone() };
     let mut c = Config::default();
     c.mount_options = vec![MountOption::RO, MountOption::NoSuid, MountOption::NoDev, MountOption::FSName("hotdesk".into()), MountOption::DefaultPermissions];
     // The apps run as another user than this program, if it runs as root.
     c.acl = if rustix::process::getuid().is_root() { SessionACL::All } else { SessionACL::Owner };
     c.n_threads = Some(4);
     c.clone_fd = true;
-    unmount(at);
     std::fs::create_dir_all(at)?;
     let session = spawn_mount(fs, at, &c).with_context(|| format!("mounting {}", at.display()))?;
-    Ok(Mount { trace, _session: session })
+    Ok(Mount { list, traces, _session: session })
 }
 
-/// Clears what a crash may have left there.
-pub fn unmount(at: &Path) {
-    // A dead mount answers nothing, so there is no asking first.
-    if std::fs::metadata(at).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
-        let _ = std::process::Command::new("fusermount3").arg("-uz").arg(at).status();
+/// Clears what a crash may have left in a folder. A dead mount may still seem to work, so only the kernel's list counts.
+pub fn unmount_all(below: &Path) {
+    let all = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    // The last one first, as it may be on top of another.
+    for m in all.lines().rev().filter_map(|l| l.split(' ').nth(1)) {
+        let at = m.replace("\\040", " ");
+        if Path::new(&at).starts_with(below) {
+            let _ = std::process::Command::new("fusermount3").arg("-uz").arg(&at).status();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_from_a_list() {
+        let dir = |p: &str| Entry { path: p.into(), time: Moment(7, 0), kind: Kind::Dir { mode: 0o755 } };
+        let t = Tree::new(Arc::new(Manifest { entries: vec![dir("a"), dir("a/b"), dir("a/b/x"), dir("a/c"), dir("a-b"), dir("b")] }));
+        let find = |p: &str| p.split('/').try_fold(ROOT, |at, n| t.child(at as u64, n));
+        for p in ["a", "a/b", "a/b/x", "a/c", "a-b", "b"] {
+            assert_eq!(t.entry(find(p).unwrap()).unwrap().path, p);
+        }
+        assert!(find("a/x").is_none() && find("c").is_none());
+        assert_eq!(t.parents[find("a/c").unwrap() as usize - 2], find("a").unwrap());
+        assert_eq!(t.attr(find("b").unwrap()).unwrap().mtime, SystemTime::UNIX_EPOCH + Duration::from_secs(7));
     }
 }

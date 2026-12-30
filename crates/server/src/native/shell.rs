@@ -1,6 +1,6 @@
 //! The taskbar, the launcher and the notifications. Each client has its own, because they show where it is.
 
-use std::{any::Any, sync::Arc};
+use std::{any::Any, collections::HashMap, sync::Arc};
 
 use dmfl_sdk::{Cx, Logic, scene::Value};
 use lift::{Action, ClientId, Content, DeskState, NoticeId, Shell, WindowState};
@@ -12,12 +12,12 @@ use crate::{desk::{self, Prompt}, pcs::{Known, PcAsk}};
 pub struct ShellState {
     pub desk: DeskState,
     pub prompts: Vec<Prompt>,
-    /// Apps that run somewhere: which and where.
-    pub runs: Vec<(String, ClientId)>,
+    /// Apps that run somewhere: which, where, and as whom.
+    pub runs: Vec<(String, ClientId, String)>,
+    /// The login of each PC.
+    pub logins: HashMap<ClientId, String>,
     /// What each PC that is here has.
     pub pcs: Vec<Known>,
-    /// Apps that are being installed, and how far that is.
-    pub jobs: Vec<(String, String)>,
     pub server: String,
     pub time: chrono::DateTime<chrono::Local>,
 }
@@ -69,7 +69,7 @@ impl App {
         };
         cx.set("windows", Value::list(windows.iter().map(row)));
         let shown = |app: &str| d.windows.iter().any(|w| w.app == app && matches!(w.content, Content::Hosted { client, .. } if client == self.me));
-        let wait = |r: &(String, ClientId)| {
+        let wait = |r: &(String, ClientId, String)| {
             let id = desk::base(&r.0);
             let name = d.apps.iter().find(|a| a.id == id).map_or(id, |a| &a.name);
             Value::map([("id", Value::from(r.0.as_str())), ("name", name.into()), ("icon", icon(d, id))])
@@ -89,14 +89,25 @@ impl App {
         cx.set("date", s.time.format("%a %-d %b").to_string());
     }
 
+    fn login(&self, s: &ShellState) -> String {
+        s.logins.get(&self.me).cloned().unwrap_or_default()
+    }
+
+    /// Everyone's, and those of this login.
+    fn apps<'a>(&self, s: &'a ShellState) -> impl Iterator<Item = &'a lift::App> {
+        let login = self.login(s);
+        s.desk.apps.iter().filter(move |a| crate::apps::owner(&a.id).is_none_or(|o| o == login))
+    }
+
     fn launcher(&self, cx: &mut Cx, s: &ShellState) {
         let d = &s.desk;
+        let login = self.login(s);
         let row = |a: &lift::App| {
-            let at = s.runs.iter().find(|r| r.0 == a.id && r.1 != self.me).map(|r| format!("on {}", name(d, r.1)));
+            let at = s.runs.iter().find(|r| r.0 == a.id && r.1 != self.me && r.2 == login).map(|r| format!("on {}", name(d, r.1)));
             Value::map([("id", Value::from(&a.id)), ("name", a.name.as_str().into()), ("summary", a.summary.as_str().into()), ("icon", icon(d, &a.id)), ("where", at.into())])
         };
-        cx.set("apps", Value::list(d.apps.iter().map(row)));
-        cx.set("me", name(d, self.me));
+        cx.set("apps", Value::list(self.apps(s).map(row)));
+        cx.set("me", format!("{login} on {}", name(d, self.me)));
         cx.set("host", s.server.as_str());
         cx.set("leaves", s.pcs.iter().any(|p| p.client == self.me && p.pc.leaves));
     }
@@ -105,7 +116,7 @@ impl App {
         let ask = |p: &Prompt| {
             let (title, yes, no) = match &p.kind {
                 desk::Ask::GiveAway { .. } => ("Move an app?", "Move it", "Keep it here"),
-                desk::Ask::Elsewhere { .. } => ("Already open", "Move here", "Separate profile"),
+                desk::Ask::Elsewhere { .. } => ("Already open", "Move here", "Leave it there"),
             };
             Value::map([("id", Value::from(p.id)), ("title", title.into()), ("text", p.text.as_str().into()), ("yes", yes.into()), ("no", no.into())])
         };
@@ -135,7 +146,7 @@ impl Logic for App {
             "launch" => act(Action::Launch { app: args[0].text(), file: None }),
             "launchFirst" => {
                 let q = args[0].text().to_lowercase();
-                if let Some(a) = s.desk.apps.iter().find(|a| a.name.to_lowercase().contains(&q)) {
+                if let Some(a) = self.apps(&s).find(|a| a.name.to_lowercase().contains(&q)) {
                     act(Action::Launch { app: a.id.clone(), file: None });
                 }
             }

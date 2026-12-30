@@ -6,17 +6,18 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-blake3 = "1.8"
-flate2 = "1"
 anyhow.workspace = true
 axum = "0.8"
 chrono = "0.4"
 dmfl-sdk.workspace = true
 hotdesk-store.workspace = true
 hotdesk-terminal.workspace = true
+libc = "0.2"
 lift.workspace = true
 notify = "8"
 postcard.workspace = true
+rayon = "1"
+rustix = { version = "1", features = ["fs", "process", "net", "rand"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

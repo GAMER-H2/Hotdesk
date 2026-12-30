@@ -61,12 +61,12 @@ if [ -z "${HOTDESK_PROGRAMS:-}" ]; then
   storage=memory
   unset HOTDESK_PROGRAMS
 fi
-# In memory, programs get a quarter of it. Fetching the rest of an app ahead only makes sense if it is kept.
+# In memory, programs get a quarter of it.
 memory=$(awk '/^MemTotal/ { print int($2 / 4194304) }' /proc/meminfo)
 if [ "$storage" = memory ]; then
   export HOTDESK_CACHE_GB=$((memory > 1 ? memory : 1))
 fi
-export HOTDESK_STORAGE=$storage HOTDESK_FILL_GB=$([ "$storage" = keep ] && echo 5 || echo 0)
+export HOTDESK_STORAGE=$storage
 export HOTDESK_SESSION=1 HOTDESK_RUN=$run HOTDESK_DATA=$data HOTDESK_KEYS=$conf
 export HOTDESK_LOG_FILE=$run/log HOTDESK_UI_HOST=$here/ui-host HOTDESK_RECOVERY=$here/hotdesk-recovery PORTHOLE_SOCKET=$run/porthole.sock
 export XDG_CACHE_HOME=$run/cache XDG_CURRENT_DESKTOP=Hotdesk XDG_SESSION_TYPE=wayland NO_COLOR=1
@@ -98,7 +98,7 @@ wait -n -p first $screen $desk
 [ "$first" = "$desk" ] && failed=
 trap '' TERM HUP INT
 
-# Apps get a moment to close and hand over their data, unless they just have.
+# Apps get a moment to close and to send what they wrote, unless they just have.
 hotdesk-client leave
 for _ in $(seq 250); do
   kill -0 $desk 2> /dev/null || break

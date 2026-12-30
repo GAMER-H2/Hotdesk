@@ -31,7 +31,7 @@ impl Logic for Tools {
         match (func, &mut self.shell) {
             ("shell", None) => {
                 let post = self.post.clone();
-                let mut t = Terminal::new(hotdesk_terminal::local(None, user()), SHELL, Arc::new(move |e| post.any(e)));
+                let mut t = Terminal::new(hotdesk_terminal::local(user()), SHELL, Arc::new(move |e| post.any(e)));
                 t.start(cx);
                 self.shell = Some(t);
                 return;
@@ -156,7 +156,7 @@ impl Logic for Here {
 fn shell(window: u64) -> Result<()> {
     let (post, r, rx) = channels()?;
     let app = compile("terminal.dmfl", hotdesk_terminal::WINDOW, &|_| None).map_err(|e| anyhow!("{e}"))?;
-    let t = Terminal::new(hotdesk_terminal::local(None, user()), (24, 86), Arc::new(move |e| post.any(e)));
+    let t = Terminal::new(hotdesk_terminal::local(user()), (24, 86), Arc::new(move |e| post.any(e)));
     let (mut inst, _) = Instance::new(Arc::new(app), Box::new(Here(t)))?;
     let mut host = Host::new(porthole_ipc::default_path(), Target::Window(window));
     show(&inst, &mut host)?;

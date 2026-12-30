@@ -18,7 +18,6 @@ use crate::{
     host::{self, Host},
     porthole::News,
     run::{self, Ctx, Order, Run, Tell},
-    sandbox::Why,
     sound::{self, Speaker},
 };
 
@@ -46,15 +45,12 @@ pub enum Ask {
 pub struct Session {
     ctx: Arc<Ctx>,
     name: String,
-    server_id: Option<DeviceId>,
-    pin: std::path::PathBuf,
     desk: DeskState,
     me: ClientId,
     /// What the server has not answered yet, oldest first.
     mine: VecDeque<(OpId, Action)>,
     op: OpId,
     trouble: Option<String>,
-    was_live: bool,
     port: Option<UnboundedSender<p::FromSession>>,
     seen: u64,
     sent: Option<p::View>,
@@ -168,14 +164,11 @@ impl Session {
         Self {
             ctx,
             name: cfg.name.clone(),
-            server_id: None,
-            pin: cfg.pin(),
             desk: DeskState::default(),
             me: 0,
             mine: VecDeque::new(),
             op: 0,
             trouble: Some("Connecting to the server.".into()),
-            was_live: false,
             port: None,
             seen: 0,
             sent: None,
@@ -221,7 +214,7 @@ impl Session {
         }
     }
 
-    /// Ends once no app runs here any more, because then their data is on the server.
+    /// Ends once no app runs here any more, because then all they wrote is on the server.
     fn leave(&mut self, now: bool) {
         tracing::info!("logging out, with {} apps open", self.runs.len());
         self.leaving = true;
@@ -232,9 +225,10 @@ impl Session {
             let _ = r.order.send(if now { Order::Quit } else { Order::Stop });
         }
         if now && self.trouble.is_some() {
-            // The server can't take their data. Whoever asked for this was told.
-            self.runs.values().for_each(|r| r.procs.kill());
-            self.runs.clear();
+            // What they wrote can't reach the server. Whoever asked for this was told.
+            for r in self.runs.values() {
+                let _ = r.order.send(Order::Kill);
+            }
         }
     }
 
@@ -294,18 +288,12 @@ impl Session {
         match e {
             Event::Live(w) => {
                 tracing::info!("connected to {}", w.server);
-                self.server_id = std::fs::read_to_string(&self.pin).ok().and_then(|s| DeviceId::parse(&s));
                 self.more = w.features.iter().any(|f| f == "local");
                 self.tells = w.features.iter().any(|f| f == "pc");
                 (self.me, self.desk) = (w.you, w.desk);
                 self.mine.clear();
-                let first = !std::mem::replace(&mut self.was_live, true);
                 self.trouble = None;
                 self.live.send_modify(|n| *n += 1);
-                if first {
-                    let c = self.ctx.clone();
-                    tokio::spawn(async move { run::leftovers(&c).await });
-                }
                 // Windows that went while nobody listened.
                 let gone: Vec<WindowId> = self.desk.windows.iter().filter(|w| matches!(w.content, Content::Hosted { client, local, .. } if client == self.me && !self.locals.contains_key(&local) && !self.shells.keys().any(|r| shell_window(*r) == local))).map(|w| w.id).collect();
                 for window in gone {
@@ -328,7 +316,7 @@ impl Session {
                     self.trouble = Some(text);
                 }
                 for r in self.runs.values() {
-                    r.procs.hold(Why::Lost, true);
+                    r.procs.hold(true);
                 }
                 self.presence();
             }
@@ -358,13 +346,12 @@ impl Session {
                 }
             }
             ToClient::StartApp(s) => {
-                let Some(server) = self.server_id else { return };
                 tracing::info!("starting {}", s.app);
                 let id = s.run;
                 if self.leaving {
                     return self.act(Action::Ended { run: id, error: None });
                 }
-                self.runs.insert(id, run::start(self.ctx.clone(), server, s));
+                self.runs.insert(id, run::start(self.ctx.clone(), s));
                 self.presence();
             }
             ToClient::StopApp { run } => {
@@ -378,10 +365,10 @@ impl Session {
                 }
                 for (id, r) in &self.runs {
                     if runs.contains(id) {
-                        // Never to go on again, as someone else may have its data now.
-                        let _ = r.order.send(Order::Lost);
+                        // It may run on another PC by now.
+                        let _ = r.order.send(Order::Kill);
                     } else {
-                        r.procs.hold(Why::Lost, false);
+                        r.procs.hold(false);
                     }
                 }
             }
@@ -427,7 +414,7 @@ impl Session {
         let running = |(id, r): (&RunId, &Run)| Running {
             run: *id,
             app: r.app.clone(),
-            lease: *r.lease.lock().unwrap(),
+            lease: None,
             windows: self.desk.windows.iter().filter(|w| matches!(w.content, Content::Hosted { run, .. } if run == *id)).map(|w| w.id).collect(),
         };
         let mut running: Vec<Running> = self.runs.iter().map(running).collect();
@@ -615,7 +602,6 @@ impl Session {
                     self.port(p::FromSession::CloseLocal { local: *local });
                 }
             }
-            Tell::Again { app } => self.act(Action::Launch { app, file: None }),
             Tell::Picture => self.show(),
             Tell::Ended { run, error } if self.shells.contains_key(&run) => self.shell_ended(run, error),
             Tell::Ended { run, error } => {

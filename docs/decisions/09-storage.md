@@ -3,8 +3,8 @@
 **Decided:** the user chooses for each PC whether programs are in memory, on the drive until they
 log out, or on the drive for good. In memory is what counts until then.
 
-- Only programs are meant. The files of the user, the data of apps, and even the lists of what is
-  in it stay in memory. Programs are the same files that anyone can download.
+- Only programs are meant, so the system of the server without the home folders. Nearly all of it is the same files
+  that anyone can download.
 - They aren't encrypted. A user can't make an encrypted folder without `root`, or without another
   layer that every read of a game would pass through. It does show which apps were used.
 - The PC keeps the choice itself, in `~/.config/hotdesk/storage`, because it needs it before it

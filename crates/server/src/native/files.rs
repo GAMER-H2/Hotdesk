@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::{any::Any, path::PathBuf};
 
 use dmfl_sdk::{Cx, Logic, scene::Value};
 use lift::Action;
@@ -9,13 +9,15 @@ struct Changed;
 
 struct Files {
     sys: Sys,
-    path: Vec<String>,
+    path: PathBuf,
+    /// Whether to list files whose names start with a dot.
+    hidden: bool,
     watch: Option<Watch>,
 }
 
 pub fn make(sys: Sys) -> Box<dyn Logic> {
-    let path = sys.file.iter().flat_map(|f| f.split('/')).filter(|p| !p.is_empty()).map(Into::into).collect();
-    Box::new(Files { sys, path, watch: None })
+    let path = sys.home.root().join(sys.file.as_deref().unwrap_or_default());
+    Box::new(Files { sys, path, hidden: false, watch: None })
 }
 
 fn icon(name: &str, dir: bool) -> &'static str {
@@ -48,32 +50,47 @@ fn when(t: i64) -> String {
 }
 
 impl Files {
-    fn at(&self, name: &str) -> String {
-        self.path.iter().map(String::as_str).chain([name]).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
+    /// The folders that lead here, with their names.
+    fn crumbs(&self) -> Vec<(String, PathBuf)> {
+        let home = self.sys.home.root();
+        let mut at = PathBuf::from("/");
+        let mut all = vec![("Server".to_string(), at.clone())];
+        let mut rest = self.path.as_path();
+        if let Ok(r) = rest.strip_prefix(home) {
+            at = home.into();
+            all.push(("Home".into(), at.clone()));
+            rest = r;
+        }
+        for c in rest.components() {
+            if let std::path::Component::Normal(n) = c {
+                at.push(n);
+                all.push((n.to_string_lossy().into(), at.clone()));
+            }
+        }
+        all
     }
 
     /// Shows another folder, or stays if it can't be read.
-    fn show(&mut self, cx: &mut Cx, path: Vec<String>) {
+    fn show(&mut self, cx: &mut Cx, path: PathBuf) {
         let old = std::mem::replace(&mut self.path, path);
         if !self.list(cx) {
             self.path = old;
             return;
         }
         let post = self.sys.post.clone();
-        self.watch = Some(Watch::new(&self.sys.home.root.join(self.at("")), move || post(Box::new(Changed))));
-        let names = std::iter::once("Home").chain(self.path.iter().map(String::as_str));
-        cx.set("path", Value::list(names.map(|n| Value::map([("name", n)]))));
-        cx.ask(Ask::Remember(Some(self.at(""))));
+        self.watch = Some(Watch::new(&self.path, move || post(Box::new(Changed))));
+        cx.set("path", Value::list(self.crumbs().into_iter().map(|c| Value::map([("name", c.0)]))));
+        cx.ask(Ask::Remember(self.path.to_str().map(Into::into)));
     }
 
     fn list(&self, cx: &mut Cx) -> bool {
-        match self.sys.home.list(&self.at("")) {
+        match self.sys.home.list(&self.path) {
             Ok(l) => {
-                let row = |f: lift::DocStat| {
+                let row = |f: crate::home::Item| {
                     let size = if f.dir { String::new() } else { bytes(f.size) };
                     Value::map([("name", Value::from(&f.name)), ("icon", icon(&f.name, f.dir).into()), ("size", size.into()), ("when", when(f.modified).into())])
                 };
-                cx.set("files", Value::list(l.into_iter().filter(|f| !f.name.starts_with('.')).map(row)));
+                cx.set("files", Value::list(l.into_iter().filter(|f| self.hidden || !f.name.starts_with('.')).map(row)));
                 cx.set("error", "");
                 true
             }
@@ -87,25 +104,24 @@ impl Files {
 
 impl Logic for Files {
     fn start(&mut self, cx: &mut Cx) {
-        let path = std::mem::take(&mut self.path);
-        self.show(cx, path);
+        self.show(cx, self.path.clone());
         if self.watch.is_none() {
-            self.show(cx, vec![]);
+            self.show(cx, self.sys.home.root().into());
         }
     }
 
     fn call(&mut self, cx: &mut Cx, func: &str, args: &[Value], viewer: u32) {
         cx.set("error", "");
         let name = args.first().map(Value::text).unwrap_or_default();
-        let one = |n: &str| !n.is_empty() && !n.contains('/') && !n.starts_with('.');
+        let one = |n: &str| !n.is_empty() && !n.contains('/') && !matches!(n, "." | "..");
+        let at = self.path.join(&name);
+        let launch = |p: &PathBuf| Action::Launch { app: "notes".into(), file: p.to_str().map(Into::into) };
         let r = match func {
             "open" => {
-                let dir = self.sys.home.root.join(self.at(&name)).is_dir();
-                if dir {
-                    let path = self.path.iter().cloned().chain([name]).collect();
-                    self.show(cx, path);
+                if self.sys.home.is_dir(&at) {
+                    self.show(cx, at);
                 } else if matches!(icon(&name, false), "icon:text") {
-                    cx.ask(Ask::Act(viewer, Action::Launch { app: "notes".into(), file: Some(self.at(&name)) }));
+                    cx.ask(Ask::Act(viewer, launch(&at)));
                 } else {
                     cx.set("error", format!("No installed app opens {name}."));
                 }
@@ -113,33 +129,36 @@ impl Logic for Files {
             }
             "go" => {
                 let n = args[0].num();
-                if n >= 0.0 {
-                    let path = self.path.iter().take(n as usize).cloned().collect();
-                    self.show(cx, path);
+                if let Some(c) = self.crumbs().into_iter().nth(n as usize).filter(|_| n >= 0.0) {
+                    self.show(cx, c.1);
                 }
                 return;
             }
-            _ if !one(&name) => Err(lift::Failure::Other("that is no name for a file".into())),
-            "makeFolder" => self.sys.home.make_dir(&self.at(&name)),
+            "hide" => {
+                self.hidden = !self.hidden;
+                cx.set("hidden", self.hidden);
+                self.list(cx);
+                return;
+            }
+            _ if !one(&name) => Err("that is no name for a file".to_string()),
+            "makeFolder" => self.sys.home.make_dir(&at),
             "makeNote" => {
-                let name = if name.contains('.') { name.clone() } else { format!("{name}.txt") };
-                let r = self.sys.home.write(0, "", &self.at(&name), 0, 0o644, b"");
-                if let Ok(Ok(_)) = r {
-                    cx.ask(Ask::Act(viewer, Action::Launch { app: "notes".into(), file: Some(self.at(&name)) }));
+                let at = if name.contains('.') { at } else { self.path.join(format!("{name}.txt")) };
+                let r = if self.sys.home.exists(&at) { Err("exists already".into()) } else { self.sys.home.write(&at, 0, b"").map(drop) };
+                if r.is_ok() {
+                    cx.ask(Ask::Act(viewer, launch(&at)));
                 }
-                r.map(drop)
+                r
             }
             "rename" => {
                 let to = args[1].text();
                 if !one(&to) {
-                    Err(lift::Failure::Other("that is no name for a file".into()))
-                } else if self.sys.home.root.join(self.at(&to)).exists() {
-                    Err(lift::Failure::Exists)
+                    Err("that is no name for a file".into())
                 } else {
-                    self.sys.home.rename(0, &self.at(&name), &self.at(&to))
+                    self.sys.home.rename(&at, &self.path.join(to))
                 }
             }
-            "remove" => self.sys.home.remove(0, &self.at(&name)),
+            "remove" => self.sys.home.remove(&at),
             _ => return,
         };
         match r {
@@ -152,7 +171,7 @@ impl Logic for Files {
     fn event(&mut self, cx: &mut Cx, e: Box<dyn Any + Send>) {
         if e.is::<Changed>() && !self.list(cx) {
             // The folder itself is gone.
-            self.show(cx, vec![]);
+            self.show(cx, self.sys.home.root().into());
         }
     }
 }

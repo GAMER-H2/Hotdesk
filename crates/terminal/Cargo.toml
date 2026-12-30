@@ -11,6 +11,5 @@ anyhow.workspace = true
 dmfl-sdk.workspace = true
 portable-pty = "0.9"
 rustix = { version = "1", features = ["fs", "process"] }
-serde_json.workspace = true
 tracing.workspace = true
 vt100 = "0.16"

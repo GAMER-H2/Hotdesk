@@ -384,14 +384,13 @@ impl Cache {
         Ok(())
     }
 
-    /// Makes the cache fit again. `marks` say which apps are here as a whole, which may not hold after that.
-    pub fn trim(&self, marks: &Path, keep: &HashSet<Hash>) -> Result<()> {
+    /// Makes the cache fit again.
+    pub fn trim(&self, keep: &HashSet<Hash>) -> Result<()> {
         let s = rustix::fs::statvfs(&self.dir)?;
         let (free, total) = (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize);
         let mut used = self.evict(u64::MAX, keep)?;
         let limit = self.room.limit(used, free, total);
         if used > limit {
-            let _ = fs::remove_dir_all(marks);
             used = self.evict(limit, keep)?;
         }
         self.used.store(used, Ordering::Relaxed);

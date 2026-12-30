@@ -5,6 +5,7 @@
   server let path = []
   server let files = []
   server let error = ""
+  server let hidden = false
   client let selected = null
   client let query = ""
   client let asking = ""
@@ -17,6 +18,7 @@
   server fn makeNote(name)
   server fn rename(from, to)
   server fn remove(name)
+  server fn hide()
 
   client fn ask(what, start) {
     asking = what
@@ -72,7 +74,7 @@
   {/if}
   {#if sure}
     <div class="ask">
-      <span class="grow">Delete {selected}? Older versions of files are kept on the server for a while.</span>
+      <span class="grow">Delete {selected}? It goes to the trash, .local/share/Trash in your home folder.</span>
       <button class="primary" onclick={() => { remove(selected); selected = null; sure = false }}>Delete</button>
       <button onclick={() => sure = false}>Cancel</button>
     </div>
@@ -94,6 +96,7 @@
   <footer>
     <span>{plural(files.length, "item", "items")}</span>
     <span class="grow"></span>
+    <button class="quiet" onclick={() => hide()}>{hidden ? "Don't show hidden files" : "Show hidden files"}</button>
     {#if selected != null}
       <button class="quiet" onclick={() => ask("rename", selected)}>Rename</button>
       <button class="quiet" onclick={() => sure = true}>Delete</button>

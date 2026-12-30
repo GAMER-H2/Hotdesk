@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dmfl-scene",
@@ -805,7 +805,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -813,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-recovery"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dmfl-sdk",
@@ -828,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-rig"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "porthole-ipc",
@@ -840,19 +839,20 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
- "blake3",
  "chrono",
  "dmfl-sdk",
- "flate2",
  "hotdesk-store",
  "hotdesk-terminal",
+ "libc",
  "lift",
  "notify",
  "postcard",
+ "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -862,39 +862,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "hotdesk-shell"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "libc",
- "portable-pty",
- "serde_json",
-]
-
-[[package]]
 name = "hotdesk-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "fastcdc",
  "lift",
  "postcard",
- "rayon",
- "rustix",
  "serde",
- "tempfile",
  "zstd",
 ]
 
 [[package]]
 name = "hotdesk-terminal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dmfl-sdk",
  "portable-pty",
  "rustix",
- "serde_json",
  "tracing",
  "vt100",
 ]
@@ -1274,7 +1260,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lift"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/lift#210e684085dc7c920faad42cd0ca04085c15bf8e"
+source = "git+https://github.com/GAMER-H2/lift#314b11841e113b5376d08b3f64b5a77820501945"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1282,9 +1268,7 @@ dependencies = [
  "postcard",
  "quinn",
  "rcgen",
- "ring",
  "rustls",
- "rustls-webpki",
  "serde",
  "serde_bytes",
  "tokio",

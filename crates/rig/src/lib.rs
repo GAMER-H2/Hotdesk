@@ -1,5 +1,7 @@
 //! A whole Hotdesk on one machine, for tests: a server, PCs with a screen that nobody sees, and a network between them
 //! that can be slow or gone. Expects `porthole` and `ui-host` in the path, next to this workspace's own programs.
+//!
+//! It makes logins, so it only runs as root, which is best done in a container.
 
 use std::{
     net::{SocketAddr, UdpSocket},
@@ -65,6 +67,33 @@ impl Drop for Killed {
     }
 }
 
+/// Can use `sudo`, and is who every PC belongs to at first.
+pub const ALEX: &str = "rig-alex";
+/// Can't.
+pub const KIM: &str = "rig-kim";
+
+fn run(program: &str, args: &[&str]) -> bool {
+    Command::new(program).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success()
+}
+
+/// Makes the two logins, with empty home folders.
+fn logins() {
+    for name in [ALEX, KIM] {
+        run("userdel", &["-rf", name]);
+        assert!(run("useradd", &["-m", name]), "making a login. These tests run as root, best in a container");
+        for d in ["Documents", "Downloads", "Music", "Pictures", "Videos"] {
+            let d = home(name).join(d);
+            std::fs::create_dir(&d).unwrap();
+            assert!(run("chown", &[&format!("{name}:"), d.to_str().unwrap()]));
+        }
+    }
+    assert!(run("gpasswd", &["-a", ALEX, "wheel"]));
+}
+
+pub fn home(login: &str) -> PathBuf {
+    Path::new("/home").join(login)
+}
+
 pub struct Server {
     pub dir: PathBuf,
     port: u16,
@@ -73,6 +102,7 @@ pub struct Server {
 
 impl Server {
     pub fn new(dir: &Path) -> Self {
+        logins();
         let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut s = Self { dir: dir.into(), port, child: None };
         s.start();
@@ -81,7 +111,7 @@ impl Server {
 
     pub fn start(&mut self) {
         let mut c = Command::new(program("hotdesk-server"));
-        c.env("HOTDESK_DATA", self.dir.join("server")).env("HOTDESK_NAME", "Test server").env("HOTDESK_TOKEN", TOKEN);
+        c.arg("serve").env("HOTDESK_RUN", self.meet()).env("HOTDESK_DATA", self.dir.join("server")).env("HOTDESK_NAME", "Test server").env("HOTDESK_TOKEN", TOKEN);
         c.env("HOTDESK_LISTEN", format!("127.0.0.1:{}", self.port)).env("HOTDESK_WEB", format!("127.0.0.1:{}", self.port));
         c.env("HOTDESK_LOG", "info,hotdesk_server=debug").stdin(Stdio::null()).stdout(Stdio::null()).stderr(log(&self.dir, "server.log"));
         self.child = Some(Killed(c.spawn().expect("starting the server")));
@@ -97,7 +127,7 @@ impl Server {
 
     /// One command, as on the command line.
     pub fn run(&self, args: &[&str]) -> String {
-        let o = Command::new(program("hotdesk-server")).args(args).env("HOTDESK_WEB", format!("127.0.0.1:{}", self.port)).output().unwrap();
+        let o = Command::new(program("hotdesk-server")).args(args).env("HOTDESK_RUN", self.meet()).env("HOTDESK_WEB", format!("127.0.0.1:{}", self.port)).output().unwrap();
         assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).into()
     }
@@ -109,7 +139,17 @@ impl Server {
     }
 
     pub fn home(&self) -> PathBuf {
-        self.dir.join("server/home")
+        home(ALEX)
+    }
+
+    /// Where commands find the server.
+    fn meet(&self) -> PathBuf {
+        self.dir.join("meet")
+    }
+
+    /// What to type in a terminal to run something on a PC.
+    pub fn on_pc(&self) -> String {
+        format!("HOTDESK_RUN={} {} run", self.meet().display(), program("hotdesk-server").display())
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -204,7 +244,7 @@ impl Pc {
         let mut c = Command::new("sh");
         c.args(["-c", "ulimit -n 800; exec \"$0\""]).arg(program("hotdesk-client"));
         c.env("PORTHOLE_SOCKET", self.dir.join("run/porthole.sock")).env("HOTDESK_DATA", self.dir.join("data")).env("HOTDESK_RUN", self.dir.join("run"));
-        c.env("HOTDESK_SERVER", self.wire.addr.to_string()).env("HOTDESK_TOKEN", TOKEN).env("HOTDESK_NAME", &self.name).env("HOTDESK_SYNC_SECONDS", "1");
+        c.env("HOTDESK_SERVER", self.wire.addr.to_string()).env("HOTDESK_TOKEN", TOKEN).env("HOTDESK_NAME", &self.name);
         c.env("HOTDESK_LOG", "info,hotdesk_client=debug,fuser=error").envs(env.iter().copied()).stdin(Stdio::null()).stderr(log(&self.dir, "client.log"));
         self.client = Some(Killed(c.spawn().expect("starting the client")));
     }
@@ -339,20 +379,21 @@ impl Pc {
     }
 }
 
-/// A terminal as an app, with this machine's own files as its runtime.
-pub fn package(dir: &Path) -> String {
-    let p = dir.join("package");
-    std::fs::create_dir_all(p.join("files/bin")).unwrap();
-    std::fs::write(p.join("files/bin/begin"), "#!/bin/sh\nread x < /app/share/note\necho \"$x\" >> $HOME/starts\nexec foot -o colors-dark.background=402010 -T \"Shell\" sh\n").unwrap();
-    std::fs::set_permissions(p.join("files/bin/begin"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::create_dir_all(p.join("files/share")).unwrap();
-    std::fs::write(p.join("files/share/note"), "started\n").unwrap();
+/// Installs an app, which is a terminal that runs `script`, or a shell.
+pub fn install(script: Option<&str>) {
+    let write = |p: &str, d: &[u8], mode| {
+        std::fs::create_dir_all(Path::new(p).parent().unwrap()).unwrap();
+        std::fs::write(p, d).unwrap();
+        std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    };
+    let begin = "#!/bin/sh\nread x < /opt/rig/note\necho \"$x\" >> starts\nexec foot -o colors-dark.background=402010 -T Shell sh\n";
+    write("/opt/rig/begin", script.unwrap_or(begin).as_bytes(), 0o755);
+    write("/opt/rig/note", b"started\n", 0o644);
     // Some weight, so that it doesn't fit into one chunk.
     let mut x = 1u64;
     let noise: Vec<u8> = (0..3_000_000).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 40) as u8 }).collect();
-    std::fs::write(p.join("files/share/noise"), noise).unwrap();
-    std::fs::write(p.join("hotdesk.json"), r#"{"id":"test.Shell","name":"Shell","version":"1","command":["begin"],"app":"files","permissions":["documents"]}"#).unwrap();
-    p.to_str().unwrap().into()
+    write("/opt/rig/noise", &noise, 0o644);
+    write("/usr/local/share/applications/rig.desktop", b"[Desktop Entry]\nType=Application\nName=Shell\nExec=/opt/rig/begin\n", 0o644);
 }
 
 /// Whether two pictures differ inside of a rectangle.

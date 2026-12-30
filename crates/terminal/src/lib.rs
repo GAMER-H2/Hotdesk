@@ -1,16 +1,14 @@
-//! A terminal: keys go in, and what a program prints comes out as rows of coloured text. The program may be a shell on
-//! this machine, or one behind a socket.
+//! A terminal: keys go in, and what a program prints comes out as rows of coloured text.
 
 use std::{
     any::Any,
     io::{Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use dmfl_sdk::{Cx, Logic, scene::Value};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -316,10 +314,32 @@ fn ours(k: &str) -> bool {
     k.starts_with("HOTDESK_") || matches!(k, "PORTHOLE_SOCKET" | "XDG_CACHE_HOME" | "XDG_CURRENT_DESKTOP" | "XDG_SESSION_TYPE" | "NO_COLOR" | "RUST_LOG")
 }
 
-/// A login shell on this machine, in `home` or else in the user's own folder. A program that runs as root names someone
-/// else as the user, because whoever sits at the screen isn't necessarily an admin.
-pub fn local(home: Option<&Path>, user: Option<u32>) -> Open {
-    let home = home.map(Path::to_path_buf);
+/// A program in a new terminal of this size, as `user` if that is someone else.
+fn begin(program: &str, args: &[&str], user: Option<(u32, u32)>, size: (u16, u16), prepare: impl FnOnce(&mut CommandBuilder)) -> Result<(Box<dyn Line>, Box<dyn Read + Send>)> {
+    let pair = native_pty_system().openpty(PtySize { rows: size.0, cols: size.1, pixel_width: 0, pixel_height: 0 })?;
+    let mut c = match user {
+        None => CommandBuilder::new(program),
+        Some((uid, gid)) => {
+            // Programs open their terminal by its name too.
+            if let Some(t) = pair.master.tty_name() {
+                rustix::fs::chown(&t, Some(rustix::fs::Uid::from_raw(uid)), None)?;
+            }
+            let mut c = CommandBuilder::new("setpriv");
+            c.args([format!("--reuid={uid}"), format!("--regid={gid}")]);
+            c.args(["--init-groups", "--", program]);
+            c
+        }
+    };
+    c.args(args);
+    prepare(&mut c);
+    let child = pair.slave.spawn_command(c)?;
+    let (from, to) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
+    Ok((Box::new(Here { master: pair.master, to, child: Some(child) }), from))
+}
+
+/// A login shell on this machine. A program that runs as root names someone else as the user, because whoever sits at
+/// the screen isn't necessarily an admin.
+pub fn local(user: Option<u32>) -> Open {
     Box::new(move |rows, cols| {
         let me = rustix::process::getuid();
         let uid = user.unwrap_or(me.as_raw());
@@ -327,74 +347,37 @@ pub fn local(home: Option<&Path>, user: Option<u32>) -> Open {
         let entry: Vec<&str> = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|e| e.len() == 7 && e[2] == uid.to_string()).unwrap_or_default();
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty() && uid == me.as_raw());
         let shell = env("SHELL").or(entry.get(6).map(|s| s.to_string())).filter(|s| Path::new(s).exists() && !s.ends_with("nologin")).unwrap_or("/bin/bash".into());
-        let folder = home.clone().or(entry.get(5).map(|h| h.into())).filter(|h| h.is_dir()).unwrap_or("/".into());
-        let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
-        let mut c = if uid == me.as_raw() {
-            CommandBuilder::new(&shell)
-        } else {
-            if let Some(t) = pair.master.tty_name() {
-                rustix::fs::chown(&t, Some(rustix::fs::Uid::from_raw(uid)), None)?;
+        let folder = entry.get(5).map(std::path::PathBuf::from).filter(|h| h.is_dir()).unwrap_or("/".into());
+        let gid = entry.get(3).and_then(|g| g.parse().ok()).unwrap_or(uid);
+        begin(&shell, &["-l"], Some((uid, gid)).filter(|_| uid != me.as_raw()), (rows, cols), |c| {
+            c.cwd(&folder);
+            c.env("HOME", &folder);
+            c.env("SHELL", &shell);
+            c.env("TERM", "xterm-256color");
+            if let Some(n) = entry.first() {
+                c.env("USER", n);
+                c.env("LOGNAME", n);
             }
-            let mut c = CommandBuilder::new("setpriv");
-            c.args([format!("--reuid={uid}"), format!("--regid={uid}")]);
-            c.args(["--init-groups", "--", &shell]);
-            c
-        };
-        c.arg("-l");
-        c.cwd(&folder);
-        c.env("HOME", &folder);
-        c.env("SHELL", &shell);
-        c.env("TERM", "xterm-256color");
-        if let Some(n) = entry.first() {
-            c.env("USER", n);
-            c.env("LOGNAME", n);
-        }
-        std::env::vars().map(|v| v.0).filter(|k| ours(k)).for_each(|k| c.env_remove(k));
-        let child = pair.slave.spawn_command(c)?;
-        let (from, to) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
-        Ok((Box::new(Here { master: pair.master, to, child: Some(child) }), from))
+            std::env::vars().map(|v| v.0).filter(|k| ours(k)).for_each(|k| c.env_remove(k));
+        })
     })
 }
 
-// ---- A shell behind a socket ----------------------------------------------------------------------------------------
-
-struct There(UnixStream);
-
-impl There {
-    fn send(&mut self, kind: u8, b: &[u8]) -> std::io::Result<()> {
-        let mut m = vec![kind];
-        m.extend((b.len() as u32).to_le_bytes());
-        m.extend(b);
-        self.0.write_all(&m)
-    }
-}
-
-impl Line for There {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<()> {
-        b.chunks(1 << 16).try_for_each(|b| self.send(0, b))
-    }
-
-    fn resize(&mut self, rows: u16, cols: u16) {
-        let _ = self.send(1, &[rows.to_le_bytes(), cols.to_le_bytes()].concat());
-    }
-}
-
-impl Drop for There {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown(std::net::Shutdown::Both);
-    }
-}
-
-/// A shell from `hotdesk-shell`, which listens at this socket.
-pub fn behind(socket: &Path, admin: bool) -> Open {
-    let at = socket.to_path_buf();
+/// The login shell of someone, who gets nothing from the environment of this program but what `extra` says.
+pub fn login(name: &str, uid: u32, gid: u32, home: &str, shell: &str, extra: Vec<(String, String)>) -> Open {
+    let (name, home, shell) = (name.to_string(), home.to_string(), shell.to_string());
     Box::new(move |rows, cols| {
-        let mut s = UnixStream::connect(&at).context("the container for shells isn't running")?;
-        // A shell that reads nothing must not hold up everyone who looks at this window.
-        s.set_write_timeout(Some(Duration::from_secs(2)))?;
-        writeln!(s, "{}", serde_json::json!({ "rows": rows, "cols": cols, "admin": admin }))?;
-        let from = s.try_clone()?;
-        Ok((Box::new(There(s)), Box::new(from)))
+        let shell = if Path::new(&shell).exists() { &shell } else { "/bin/sh" };
+        let other = Some((uid, gid)).filter(|_| uid != rustix::process::getuid().as_raw());
+        begin(shell, &["-l"], other, (rows, cols), |c| {
+            c.env_clear();
+            let lang = std::fs::read_to_string("/etc/locale.conf").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("LANG=")).map(|l| l.trim_matches('"').to_string()));
+            for (k, v) in [("HOME", home.as_str()), ("USER", &name), ("LOGNAME", &name), ("SHELL", shell), ("TERM", "xterm-256color"), ("LANG", lang.as_deref().unwrap_or("C.UTF-8")), ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin")] {
+                c.env(k, v);
+            }
+            extra.iter().for_each(|(k, v)| c.env(k, v));
+            c.cwd(if Path::new(&home).is_dir() { &home } else { "/" });
+        })
     })
 }
 

@@ -9,7 +9,10 @@ use std::{
     any::Any,
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -19,12 +22,12 @@ use dmfl_sdk::{
 };
 use hotdesk_terminal::Terminal;
 pub use hotdesk_terminal::{Post, Resized};
-use lift::{Action, ClientId, InstanceId, Shell};
+use lift::{Action, ClientId, InstanceId, Login, Shell};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use shell::ShellState;
 
-use crate::{home::Home, pcs::PcAsk, web::Cmd};
+use crate::{home::Home, pcs::PcAsk};
 
 /// What an app can ask of the server.
 pub enum Ask {
@@ -32,9 +35,7 @@ pub enum Ask {
     Pc(ClientId, PcAsk),
     /// A shell on that PC, seen only there.
     ShellOf(ClientId),
-    /// Changes to the apps on the server. Whoever asks for them has to be an admin.
-    Apps(ClientId, Cmd),
-    /// Answers an offer to move an app here, or to start it with a profile of its own.
+    /// Answers an offer to move an app here.
     Elsewhere { by: ClientId, prompt: u64, move_it: bool },
     /// What to open again after a restart.
     Remember(Option<String>),
@@ -42,13 +43,12 @@ pub enum Ask {
 
 /// What logic gets to work with.
 pub struct Sys {
-    pub home: Arc<Home>,
+    /// With the rights of whoever opened it.
+    pub home: Home,
     pub post: Post,
     pub file: Option<String>,
     /// Which app this is, among those that run.
     pub id: InstanceId,
-    /// Opened by an admin, and only for admins.
-    pub admin: bool,
 }
 
 type Make = fn(Sys) -> Box<dyn Logic>;
@@ -63,36 +63,29 @@ struct Kind {
 const KINDS: &[Kind] = &[
     Kind { id: "files", summary: "The files of this desktop", source: include_str!("../../../apps/files.dmfl"), make: files::make },
     Kind { id: "notes", summary: "Write together", source: include_str!("../../../apps/notes.dmfl"), make: notes::make },
-    Kind { id: "settings", summary: "Screen, sound, storage and apps", source: include_str!("../../../apps/settings.dmfl"), make: settings::make },
+    Kind { id: "settings", summary: "Screen, sound and storage", source: include_str!("../../../apps/settings.dmfl"), make: settings::make },
     Kind { id: "terminal", summary: "A shell on the server", source: hotdesk_terminal::WINDOW, make: terminal },
 ];
 
-/// What everyone else sees of an admin's window.
+/// What everyone else sees of a window with someone's files.
 const LOCKED: (&str, &str) = ("locked", include_str!("../../../apps/locked.dmfl"));
-
-/// The socket of `hotdesk-shell`. Without one, shells run next to the server and as its user, which is only fine where
-/// every PC is trusted with everything.
-fn shells() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOTDESK_SHELL").filter(|p| !p.is_empty()).map(Into::into)
-}
 
 struct OnServer {
     terminal: Terminal,
-    admin: bool,
+    login: String,
 }
 
 fn terminal(sys: Sys) -> Box<dyn Logic> {
-    let open = match shells() {
-        Some(s) => hotdesk_terminal::behind(&s, sys.admin),
-        None => hotdesk_terminal::local(Some(&sys.home.root), None),
-    };
-    Box::new(OnServer { terminal: Terminal::new(open, (24, 86), sys.post), admin: sys.admin })
+    let l = sys.home.login;
+    // `hotdesk run` tells by this which PC to open a program on.
+    let open = hotdesk_terminal::login(&l.name, l.uid, l.gid, &l.home, &l.shell, vec![("HOTDESK_WINDOW".into(), sys.id.to_string())]);
+    Box::new(OnServer { terminal: Terminal::new(open, (24, 86), sys.post), login: l.name })
 }
 
 impl Logic for OnServer {
     fn start(&mut self, cx: &mut Cx) {
-        cx.set("place", if self.admin { "On the server, as an admin" } else { "On the server" });
-        cx.set("title", if self.admin { "Terminal (admin)" } else { "Terminal" });
+        cx.set("place", format!("{} on the server", self.login));
+        cx.set("title", "Terminal");
         cx.set("more", true);
         self.terminal.start(cx);
     }
@@ -118,6 +111,8 @@ struct Inner {
 }
 
 pub struct Running {
+    /// The PC that used it last.
+    pub last: AtomicU32,
     inner: Mutex<Inner>,
 }
 
@@ -145,6 +140,7 @@ impl Running {
 
     pub fn up(&self, by: ClientId, m: Up) -> Result<After> {
         let mut i = self.inner.lock().unwrap();
+        self.last.store(by, Ordering::Relaxed);
         let o = i.app.up(by, m)?;
         Ok(self.after(&mut i, o))
     }
@@ -172,7 +168,6 @@ impl Running {
 pub struct Natives {
     apps: HashMap<&'static str, Arc<App>>,
     running: Mutex<HashMap<InstanceId, Arc<Running>>>,
-    home: Arc<Home>,
     pub locked: Arc<Running>,
 }
 
@@ -183,7 +178,7 @@ impl Logic for Still {
 }
 
 impl Natives {
-    pub fn new(home: Arc<Home>) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let sources = KINDS.iter().map(|k| (k.id, k.source)).chain(SHELL).chain([LOCKED]);
         let apps = sources
             .map(|(id, src)| {
@@ -192,8 +187,8 @@ impl Natives {
             })
             .collect::<Result<HashMap<_, Arc<App>>>>()?;
         let (app, _) = Instance::new(apps[LOCKED.0].clone(), Box::new(Still))?;
-        let locked = Arc::new(Running { inner: Mutex::new(Inner { app, viewers: HashMap::new() }) });
-        Ok(Self { apps, running: Mutex::default(), home, locked })
+        let locked = Arc::new(Running { last: 0.into(), inner: Mutex::new(Inner { app, viewers: HashMap::new() }) });
+        Ok(Self { apps, running: Mutex::default(), locked })
     }
 
     /// Entries for the launcher, with the size of their windows.
@@ -204,7 +199,7 @@ impl Natives {
                 let mut name = k.id.to_string();
                 name[..1].make_ascii_uppercase();
                 let w = &self.apps[k.id].program.window;
-                (lift::App { id: k.id.into(), name, summary: k.summary.into(), icon: None, native: true, size: 0 }, (w.width, w.height))
+                (lift::App { id: k.id.into(), name, summary: k.summary.into(), icon: None, native: true }, (w.width, w.height))
             })
             .collect()
     }
@@ -215,23 +210,23 @@ impl Natives {
 
     fn put(&self, id: InstanceId, app: &str, make: impl FnOnce(Sys) -> Box<dyn Logic>, sys: Sys) -> Result<After> {
         let (app, o) = Instance::new(self.apps.get(app).context("no such app")?.clone(), make(sys))?;
-        let r = Arc::new(Running { inner: Mutex::new(Inner { app, viewers: HashMap::new() }) });
+        let r = Arc::new(Running { last: 0.into(), inner: Mutex::new(Inner { app, viewers: HashMap::new() }) });
         let after = r.after(&mut r.inner.lock().unwrap(), o);
         self.running.lock().unwrap().insert(id, r);
         Ok(after)
     }
 
     /// Starts an app. `post` delivers what it hears from its own threads.
-    pub fn start(&self, id: InstanceId, app: &str, file: Option<String>, admin: bool, post: Post) -> Result<After> {
+    pub fn start(&self, id: InstanceId, app: &str, file: Option<String>, login: Login, post: Post) -> Result<After> {
         let k = KINDS.iter().find(|k| k.id == app).context("no such app")?;
-        self.put(id, app, k.make, Sys { home: self.home.clone(), post, file, id, admin })
+        self.put(id, app, k.make, Sys { home: Home { login }, post, file, id })
     }
 
     /// Starts the taskbar and its like for a client.
-    pub fn start_shell(&self, client: ClientId, post: Post) -> Result<()> {
+    pub fn start_shell(&self, client: ClientId, login: &Login, post: Post) -> Result<()> {
         for (s, (name, _)) in Shell::ALL.into_iter().zip(SHELL) {
             if self.get(s.instance(client)).is_none() {
-                self.put(s.instance(client), name, |_| shell::make(s, client), Sys { home: self.home.clone(), post: post.clone(), file: None, id: s.instance(client), admin: false })?;
+                self.put(s.instance(client), name, |_| shell::make(s, client), Sys { home: Home { login: login.clone() }, post: post.clone(), file: None, id: s.instance(client) })?;
             }
         }
         Ok(())

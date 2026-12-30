@@ -1,4 +1,4 @@
-# The server, and the place where its terminals run. For a virtual PC in the browser, see vm.yaml.
+# The server: an Arch Linux system with the desktop, the apps and the home folders. For a virtual PC in the browser, see vm.yaml.
 name: hotdesk
 
 x-stevedore95:
@@ -12,51 +12,28 @@ services:
     image: hotdesk-server:dev
     hostname: hotdesk
     restart: unless-stopped
-    init: true
+    stop_grace_period: 20s
     environment:
       HOTDESK_NAME: ${HOTDESK_NAME:-Home server}
       HOTDESK_TOKEN: ${HOTDESK_TOKEN:?run ./setup first}
+      # Only for the first start, when it makes this login.
+      HOTDESK_LOGIN: ${LOGIN:?run ./setup first}
       HOTDESK_PASSWORD: ${PASSWORD}
-      HOTDESK_SHELL: /run/hotdesk-shell/socket
     ports:
       # The page, for a browser.
       - "${WEB_ADDRESS:-0.0.0.0}:${WEB_PORT:-7480}:8080"
       # What PCs connect to. Set LISTEN=0.0.0.0 in .env to let real ones in.
       - "${LISTEN:-127.0.0.1}:7443:7443/udp"
-    volumes: ["server:/data", "shell-socket:/run/hotdesk-shell:ro"]
-    group_add: ["7480"]
+    # The whole system, so what is installed and changed stays when the container is made anew.
+    volumes: ["server:/data", "home:/home", "usr:/usr", "etc:/etc", "var:/var", "opt:/opt"]
     cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-
-  # Admins have sudo in here. It has the home folder, and nothing else of the server. What they install is in the
-  # volumes, so it stays when the container is made anew.
-  shell:
-    build: { context: ., dockerfile: deploy/Dockerfile, target: shell }
-    image: hotdesk-shell:dev
-    hostname: hotdesk
-    restart: unless-stopped
-    depends_on: [server]
-    environment: { PASSWORD: "${PASSWORD}" }
-    networks: [shell]
-    volumes:
-      - { type: volume, source: server, target: /home/hotdesk, volume: { subpath: home } }
-      - shell-socket:/run/hotdesk-shell
-      - shell-usr:/usr
-      - shell-etc:/etc
-      - shell-var:/var
-      - shell-opt:/opt
-    cap_drop: [ALL]
-    # What sudo and pacman need. These are fewer than Docker gives by default.
+    # What sudo, pacman and acting for each login need. These are fewer than Docker gives by default.
     cap_add: [AUDIT_WRITE, CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, NET_BIND_SERVICE, SETFCAP, SETGID, SETPCAP, SETUID, SYS_CHROOT]
-
-networks:
-  default:
-  shell:
 
 volumes:
   server:
-  shell-socket:
-  shell-usr:
-  shell-etc:
-  shell-var:
-  shell-opt:
+  home:
+  usr:
+  etc:
+  var:
+  opt:

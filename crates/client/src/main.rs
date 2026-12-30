@@ -3,7 +3,7 @@
 mod cache;
 mod config;
 mod control;
-mod docs;
+mod homefs;
 mod host;
 mod mount;
 mod porthole;
@@ -32,21 +32,19 @@ Usage: hotdesk-client [COMMAND]
   retry              try to connect now
   server ADDRESS     use another server from now on
   join ADDRESS       ask a server to let this PC in, and wait until it does
-  leave              close the apps here, save their data and end
+  leave              close the apps here and end
 
 Environment:
   HOTDESK_SERVER         address of the server, with a port if it isn't 7443
   HOTDESK_TOKEN          the server's secret, to join without approval
   HOTDESK_NAME           name of this PC (its host name)
-  HOTDESK_DATA           cache, state folders and keys (/var/lib/hotdesk-client)
+  HOTDESK_DATA           programs, caches and keys (/var/lib/hotdesk-client)
   HOTDESK_KEYS           the key of this PC and the address of its server, if they are kept elsewhere
   HOTDESK_RUN            sockets and mounts (/run/hotdesk)
   HOTDESK_USER           user ID that apps run as, if this runs as root (1000)
   HOTDESK_CACHE_GB       room for programs (20, or most of the drive if HOTDESK_STORAGE says so)
   HOTDESK_PROGRAMS       folder for programs, if not in HOTDESK_DATA
-  HOTDESK_STORAGE        memory, session or keep: what that folder is, for PCs where the user can choose
-  HOTDESK_FILL_GB        apps up to this size are completed in the background (3)
-  HOTDESK_SYNC_SECONDS   how often the data of running apps goes to the server (10)";
+  HOTDESK_STORAGE        memory, session or keep: what that folder is, for PCs where the user can choose";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -122,9 +120,11 @@ async fn run() -> Result<()> {
     files.current = files.maximum;
     let _ = setrlimit(Resource::Nofile, files);
     let cfg = config::Config::load()?;
-    for d in ["state", "cache", "blobs"] {
+    for d in ["cache", "blobs"] {
         std::fs::create_dir_all(cfg.data.join(d))?;
     }
+    // Before anything is removed in there, because it could be on the server.
+    mount::unmount_all(&cfg.run);
     std::fs::create_dir_all(cfg.run.join("mnt"))?;
     std::fs::create_dir_all(&cfg.keys)?;
     // Other users of this PC have no business in here, but apps must get through to what they are shown.
@@ -154,8 +154,6 @@ async fn run() -> Result<()> {
     let presence = Presence { name: cfg.name.clone(), screen, ..Default::default() };
     let link_cfg = link::Config { server: cfg.server.clone(), identity, token: cfg.token.clone(), pin: cfg.pin(), timing };
     let (link, events) = Link::start(link_cfg, presence)?;
-    let owner = cfg.user.unwrap_or(rustix::process::getuid().as_raw());
-    let docs = docs::mount(link.clone(), &cfg.run.join("files"), owner).inspect_err(|e| tracing::error!("no shared files for apps: {e:#}")).ok();
     let (tell, tells) = unbounded_channel();
     let drive = cfg.storage.is_some_and(|s| s != lift::Storage::Memory);
     let room = match cfg.cache {
@@ -168,28 +166,18 @@ async fn run() -> Result<()> {
         data: cfg.data.clone(),
         programs: cfg.programs.clone(),
         run: cfg.run.clone(),
-        store: hotdesk_store::Store::open(&cfg.data.join("chunks"))?,
-        files: docs.as_ref().map(|_| cfg.run.join("files")),
         user: cfg.user,
-        pulse: sound::socket().filter(|_| cfg.user.is_none()),
-        fill: cfg.fill,
-        sync: Duration::from_secs(cfg.sync.max(1)),
+        sound: sound::folder().filter(|_| cfg.user.is_none()),
+        pin: cfg.pin(),
         mounts: Mutex::default(),
         tell,
-        begun: Default::default(),
-    });
-    let c = ctx.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = run::tidy(&c) {
-            tracing::warn!("tidying up: {e:#}");
-        }
     });
     if cfg.session {
         // The PC is also used for other things, and nobody would notice before its memory or drive is full.
         let c = ctx.clone();
         std::thread::spawn(move || {
             loop {
-                if let Err(e) = c.cache.trim(&c.programs.join("complete"), &Default::default()) {
+                if let Err(e) = c.cache.trim(&Default::default()) {
                     tracing::warn!("cache: {e:#}");
                 }
                 std::thread::sleep(Duration::from_secs(15));
@@ -226,6 +214,5 @@ async fn run() -> Result<()> {
         _ = tokio::signal::ctrl_c() => {}
     }
     link.close().await;
-    drop(docs);
     Ok(())
 }

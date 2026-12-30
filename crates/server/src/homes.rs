@@ -1,0 +1,368 @@
+//! The home folders, for apps that run on PCs. Each request is a call of a file system, and is done with the rights of
+//! the login that the PC is linked to.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
+    fs::File,
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::FileExt},
+    },
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use lift::{ClientId, Failure, HomeRequest, Login, Moment, Name, Part, Place, Response, Room, RunId, Stat, Time};
+use rustix::{
+    fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Timespec, Timestamps},
+    io::Errno,
+};
+
+use crate::logins::As;
+
+/// Answers kept, in case a request comes twice.
+const KEPT: usize = 512;
+/// Most that is read at once.
+const READ: usize = 4 << 20;
+
+type Res<T> = Result<T, Failure>;
+
+/// What a run of an app has open.
+struct Session {
+    client: ClientId,
+    login: Login,
+    files: Mutex<HashMap<u64, Arc<File>>>,
+    done: Mutex<VecDeque<(u64, Arc<OnceLock<Response>>)>>,
+}
+
+#[derive(Default)]
+pub struct Homes(Mutex<HashMap<RunId, Arc<Session>>>);
+
+fn os(e: Errno) -> Failure {
+    Failure::Os(e.raw_os_error())
+}
+
+fn io(e: std::io::Error) -> Failure {
+    e.raw_os_error().map_or_else(|| Failure::Other(e.to_string()), Failure::Os)
+}
+
+fn stat(s: &fs::Stat) -> Stat {
+    let t = |s: i64, n: u64| Moment(s, n as u32);
+    Stat {
+        ino: s.st_ino,
+        mode: s.st_mode,
+        links: s.st_nlink as u32,
+        uid: s.st_uid,
+        gid: s.st_gid,
+        size: s.st_size as u64,
+        blocks: s.st_blocks as u64,
+        atime: t(s.st_atime, s.st_atime_nsec),
+        mtime: t(s.st_mtime, s.st_mtime_nsec),
+        ctime: t(s.st_ctime, s.st_ctime_nsec),
+    }
+}
+
+const FOLDER: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+/// A folder in the home folder and a name in it, which never lead anywhere else.
+fn place<'a>(home: &OwnedFd, p: &'a Name) -> Res<(OwnedFd, &'a OsStr)> {
+    let (dir, name) = match p.0.iter().rposition(|b| *b == b'/') {
+        Some(i) => (&p.0[..i], &p.0[i + 1..]),
+        None => (&b""[..], &p.0[..]),
+    };
+    if name == b".." || name.is_empty() && !p.0.is_empty() {
+        return Err(Failure::Denied);
+    }
+    let name = OsStr::from_bytes(if name.is_empty() { b"." } else { name });
+    let dir = OsStr::from_bytes(if dir.is_empty() { b"." } else { dir });
+    let dir = fs::openat2(home, dir, FOLDER, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS).map_err(os)?;
+    Ok((dir, name))
+}
+
+fn mode(m: u32) -> Mode {
+    Mode::from_raw_mode(m & 0o7777)
+}
+
+/// The PC has applied the mask of the program there already, so ours must not take away more.
+fn exactly(dir: &OwnedFd, name: &OsStr, m: u32) -> Res<()> {
+    if m & 0o022 != 0 { fs::chmodat(dir, name, mode(m), AtFlags::empty()).map_err(os) } else { Ok(()) }
+}
+
+impl Session {
+    fn file(&self, n: u64) -> Res<Arc<File>> {
+        self.files.lock().unwrap().get(&n).cloned().ok_or(Failure::NotOpen)
+    }
+
+    fn stat(&self, home: &OwnedFd, p: &Place) -> Res<Stat> {
+        let s = match p {
+            Place::Open(n) => fs::fstat(self.file(*n)?),
+            Place::Path(p) => {
+                let (dir, name) = place(home, p)?;
+                fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+            }
+        };
+        Ok(stat(&s.map_err(os)?))
+    }
+
+    fn set(&self, home: &OwnedFd, p: &Place, size: Option<u64>, m: Option<u32>, atime: Option<Time>, mtime: Option<Time>) -> Res<()> {
+        // Any file can be opened this way, whatever its mode, and then changed by the name it has in /proc.
+        let at = match p {
+            Place::Open(n) => format!("/proc/self/fd/{}", self.file(*n)?.as_raw_fd()),
+            Place::Path(_) => String::new(),
+        };
+        if let Some(n) = size {
+            match p {
+                Place::Open(f) => fs::ftruncate(self.file(*f)?, n).map_err(os)?,
+                Place::Path(p) => {
+                    let (dir, name) = place(home, p)?;
+                    let f = fs::openat(dir, name, OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(os)?;
+                    fs::ftruncate(f, n).map_err(os)?;
+                }
+            }
+        }
+        if let Some(m) = m {
+            match p {
+                Place::Open(_) => fs::chmod(&at, mode(m)).map_err(os)?,
+                Place::Path(p) => {
+                    let (dir, name) = place(home, p)?;
+                    let f = fs::openat(dir, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(os)?;
+                    fs::chmod(format!("/proc/self/fd/{}", f.as_raw_fd()), mode(m)).map_err(os)?;
+                }
+            }
+        }
+        if atime.is_some() || mtime.is_some() {
+            let t = |t: Option<Time>| match t {
+                None => Timespec { tv_sec: 0, tv_nsec: fs::UTIME_OMIT },
+                Some(Time::Now) => Timespec { tv_sec: 0, tv_nsec: fs::UTIME_NOW },
+                Some(Time::At(m)) => Timespec { tv_sec: m.0, tv_nsec: m.1.min(999_999_999) as _ },
+            };
+            let t = Timestamps { last_access: t(atime), last_modification: t(mtime) };
+            match p {
+                Place::Open(_) => fs::utimensat(fs::CWD, &at, &t, AtFlags::empty()).map_err(os)?,
+                Place::Path(p) => {
+                    let (dir, name) = place(home, p)?;
+                    fs::utimensat(dir, name, &t, AtFlags::SYMLINK_NOFOLLOW).map_err(os)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&self, r: HomeRequest) -> Res<Response> {
+        // These need no rights, because the file is open already.
+        match r {
+            HomeRequest::Read { file, at, len } => {
+                let f = self.file(file)?;
+                let mut b = vec![0; (len as usize).min(READ)];
+                let mut got = 0;
+                while got < b.len() {
+                    match f.read_at(&mut b[got..], at + got as u64) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(io(e)),
+                    }
+                }
+                b.truncate(got);
+                return Ok(Response::Blob(b));
+            }
+            HomeRequest::Write { file, parts } => {
+                let f = self.file(file)?;
+                let now = || Ok::<_, Failure>(stat(&fs::fstat(&*f).map_err(os)?));
+                let before = now()?;
+                for Part { at, data } in parts {
+                    f.write_all_at(&data, at).map_err(io)?;
+                }
+                return Ok(Response::Wrote { before, after: now()? });
+            }
+            HomeRequest::Sync { file } => return self.file(file)?.sync_all().map(|_| Response::Ok).map_err(io),
+            HomeRequest::Close { file } => {
+                self.files.lock().unwrap().remove(&file);
+                return Ok(Response::Ok);
+            }
+            _ => {}
+        }
+        let _them = As::new(&self.login);
+        let home = fs::open(&self.login.home, FOLDER, Mode::empty()).map_err(os)?;
+        match r {
+            HomeRequest::Stat(p) => return self.stat(&home, &p).map(Response::Stat),
+            HomeRequest::List(p) => {
+                let (dir, name) = place(&home, &p)?;
+                let dir = fs::openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(os)?;
+                let mut all = vec![];
+                for e in fs::Dir::read_from(&dir).map_err(os)? {
+                    let e = e.map_err(os)?;
+                    let n = e.file_name();
+                    if !matches!(n.to_bytes(), b"." | b"..")
+                        && let Ok(s) = fs::statat(&dir, n, AtFlags::SYMLINK_NOFOLLOW)
+                    {
+                        all.push((Name(n.to_bytes().into()), stat(&s)));
+                    }
+                }
+                return Ok(Response::List(all));
+            }
+            HomeRequest::ReadLink(p) => {
+                let (dir, name) = place(&home, &p)?;
+                return Ok(Response::Link(Name(fs::readlinkat(dir, name, vec![]).map_err(os)?.into_bytes())));
+            }
+            HomeRequest::Room => {
+                let s = fs::fstatvfs(&home).map_err(os)?;
+                return Ok(Response::Room(Room { block: s.f_frsize as u32, blocks: s.f_blocks, free: s.f_bfree, usable: s.f_bavail, files: s.f_files, free_files: s.f_ffree }));
+            }
+            HomeRequest::Open { file, path, flags, mode: m } => {
+                let have = self.files.lock().unwrap().contains_key(&file);
+                if !have {
+                    let allowed = OFlags::ACCMODE | OFlags::CREATE | OFlags::EXCL | OFlags::TRUNC | OFlags::APPEND;
+                    let flags = OFlags::from_bits_retain(flags) & allowed;
+                    let (dir, name) = place(&home, &path)?;
+                    let there = || fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
+                    let new = flags.contains(OFlags::CREATE) && (flags.contains(OFlags::EXCL) || !there());
+                    // Doesn't wait for the other end of a pipe.
+                    let f = fs::openat(&dir, name, flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, mode(m)).map_err(os)?;
+                    if new {
+                        exactly(&dir, name, m)?;
+                    }
+                    self.files.lock().unwrap().insert(file, Arc::new(f.into()));
+                }
+                return self.stat(&home, &Place::Open(file)).map(Response::Stat);
+            }
+            HomeRequest::Set { place, size, mode, atime, mtime } => {
+                self.set(&home, &place, size, mode, atime, mtime)?;
+                return self.stat(&home, &place).map(Response::Stat);
+            }
+            HomeRequest::MakeDir { path, mode: m } => {
+                let (dir, name) = place(&home, &path)?;
+                fs::mkdirat(&dir, name, mode(m)).map_err(os)?;
+                exactly(&dir, name, m)?;
+                return self.stat(&home, &Place::Path(path)).map(Response::Stat);
+            }
+            HomeRequest::MakeNode { path, mode: m } => {
+                let kind = FileType::from_raw_mode(m);
+                if !matches!(kind, FileType::Socket | FileType::Fifo | FileType::RegularFile) {
+                    return Err(os(Errno::PERM));
+                }
+                let (dir, name) = place(&home, &path)?;
+                fs::mknodat(&dir, name, kind, mode(m), 0).map_err(os)?;
+                exactly(&dir, name, m)?;
+                return self.stat(&home, &Place::Path(path)).map(Response::Stat);
+            }
+            HomeRequest::MakeLink { path, to } => {
+                let (dir, name) = place(&home, &path)?;
+                fs::symlinkat(OsStr::from_bytes(&to.0), dir, name).map_err(os)?;
+                return self.stat(&home, &Place::Path(path)).map(Response::Stat);
+            }
+            HomeRequest::HardLink { from, to } => {
+                let ((a, x), (b, y)) = (place(&home, &from)?, place(&home, &to)?);
+                fs::linkat(a, x, b, y, AtFlags::empty()).map_err(os)?;
+                return self.stat(&home, &Place::Path(to)).map(Response::Stat);
+            }
+            HomeRequest::Remove { path, dir: is_dir } => {
+                let (dir, name) = place(&home, &path)?;
+                fs::unlinkat(dir, name, if is_dir { AtFlags::REMOVEDIR } else { AtFlags::empty() }).map_err(os)?;
+            }
+            HomeRequest::Rename { from, to, flags } => {
+                let ((a, x), (b, y)) = (place(&home, &from)?, place(&home, &to)?);
+                let flags = RenameFlags::from_bits(flags).ok_or(os(Errno::INVAL))?;
+                fs::renameat_with(a, x, b, y, flags).map_err(os)?;
+            }
+            HomeRequest::Read { .. } | HomeRequest::Write { .. } | HomeRequest::Sync { .. } | HomeRequest::Close { .. } => unreachable!("answered above"),
+        }
+        Ok(Response::Ok)
+    }
+}
+
+impl Homes {
+    /// A run starts on this PC, or did before the server was restarted.
+    pub fn begin(&self, run: RunId, client: ClientId, login: Login) {
+        self.0.lock().unwrap().insert(run, Arc::new(Session { client, login, files: Mutex::default(), done: Mutex::default() }));
+    }
+
+    /// The others have ended. Nothing that they still want to write counts.
+    pub fn keep(&self, goes_on: impl Fn(&RunId) -> bool) {
+        self.0.lock().unwrap().retain(|r, _| goes_on(r));
+    }
+
+    pub fn answer(&self, by: ClientId, run: RunId, op: u64, what: HomeRequest) -> Response {
+        let Some(s) = self.0.lock().unwrap().get(&run).filter(|s| s.client == by).cloned() else { return Response::Error(Failure::Over) };
+        let run = || s.run(what).unwrap_or_else(Response::Error);
+        if op == 0 {
+            return run();
+        }
+        let slot = {
+            let mut done = s.done.lock().unwrap();
+            match done.iter().rev().find(|d| d.0 == op) {
+                Some(d) => d.1.clone(),
+                None => {
+                    if done.len() >= KEPT {
+                        done.pop_front();
+                    }
+                    done.push_back((op, Arc::default()));
+                    done.back().unwrap().1.clone()
+                }
+            }
+        };
+        // If it is being done right now, this waits for the end of it.
+        slot.get_or_init(run).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(s: &str) -> Name {
+        Name(s.into())
+    }
+
+    fn homes(at: &std::path::Path) -> Homes {
+        let h = Homes::default();
+        let l = Login { name: "x".into(), uid: rustix::process::getuid().as_raw(), gid: rustix::process::getgid().as_raw(), home: at.to_str().unwrap().into(), shell: String::new() };
+        h.begin(5, 1, l);
+        h
+    }
+
+    #[test]
+    fn a_file_is_written_read_and_outlives_its_name() {
+        let t = tempfile::tempdir().unwrap();
+        let h = homes(t.path());
+        let ask = |op, what| h.answer(1, 5, op, what);
+        let flags = (OFlags::RDWR | OFlags::CREATE | OFlags::EXCL).bits();
+        let open = |file| HomeRequest::Open { file, path: name("a"), flags, mode: 0o664 };
+        let Response::Stat(s) = ask(1, open(7)) else { panic!() };
+        assert_eq!(s.mode & 0o7777, 0o664);
+        // The answer was lost, so it asks again. Someone else can't make the same file.
+        assert!(matches!(ask(1, open(7)), Response::Stat(_)));
+        assert!(matches!(ask(2, open(8)), Response::Error(Failure::Os(libc::EEXIST))));
+        let part = |at, d: &str| Part { at, data: d.into() };
+        let Response::Wrote { before, after } = ask(3, HomeRequest::Write { file: 7, parts: vec![part(0, "hello"), part(4, "p me")] }) else { panic!() };
+        assert_eq!((before.size, after.size), (0, 8));
+        assert!(matches!(ask(4, HomeRequest::Remove { path: name("a"), dir: false }), Response::Ok));
+        assert!(matches!(ask(4, HomeRequest::Remove { path: name("a"), dir: false }), Response::Ok));
+        assert!(matches!(ask(5, HomeRequest::Remove { path: name("a"), dir: false }), Response::Error(Failure::Os(libc::ENOENT))));
+        let read = || h.answer(1, 5, 0, HomeRequest::Read { file: 7, at: 2, len: 100 });
+        assert!(matches!(read(), Response::Blob(b) if b == b"llp me"));
+        assert!(matches!(ask(0, HomeRequest::Stat(Place::Open(7))), Response::Stat(s) if s.links == 0));
+        assert!(matches!(h.answer(2, 5, 0, HomeRequest::Room), Response::Error(Failure::Over)), "it is no app of that PC");
+        // The app has gone on elsewhere.
+        h.keep(|r| *r != 5);
+        assert!(matches!(read(), Response::Error(Failure::Over)));
+    }
+
+    #[test]
+    fn nothing_outside_can_be_reached() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("home/in")).unwrap();
+        std::fs::write(t.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink("..", t.path().join("home/out")).unwrap();
+        std::os::unix::fs::symlink("../secret", t.path().join("home/link")).unwrap();
+        let h = homes(&t.path().join("home"));
+        let open = |p: &str| h.answer(1, 5, 0, HomeRequest::Open { file: 1, path: name(p), flags: 0, mode: 0 });
+        for p in ["../secret", "/etc/passwd", "out/secret", "link", "in/../../secret", "in/..", "..", "in/"] {
+            assert!(matches!(open(p), Response::Error(_)), "{p}");
+        }
+        assert!(matches!(h.answer(1, 5, 0, HomeRequest::Stat(Place::Path(name("link")))), Response::Stat(s) if s.mode & 0o170000 == 0o120000));
+        let up = |p: &str| h.answer(1, 5, 1, HomeRequest::Rename { from: name("in"), to: name(p), flags: 0 });
+        assert!(matches!(up("../in"), Response::Error(_)) && t.path().join("home/in").exists());
+        assert!(matches!(h.answer(1, 5, 0, HomeRequest::MakeNode { path: name("dev"), mode: 0o020666 }), Response::Error(_)));
+    }
+}

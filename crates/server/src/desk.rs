@@ -1,7 +1,7 @@
 //! The one desktop that all clients share, as a plain state machine: an action goes in, changes and effects come out.
 //! The server runs actions one after another, so everyone agrees on their order and the latest one wins.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use lift::*;
 use serde::{Deserialize, Serialize};
@@ -9,12 +9,11 @@ use serde::{Deserialize, Serialize};
 /// Something the rest of the server has to do.
 #[derive(Clone, Debug)]
 pub enum Effect {
-    /// `by` is who opened it.
-    StartNative { instance: InstanceId, app: String, file: Option<String>, by: ClientId },
+    StartNative { instance: InstanceId, app: String, file: Option<String> },
     StopNative { instance: InstanceId },
     Send { to: ClientId, message: ToClient },
-    /// Start this app on a client, once its release is looked up.
-    StartHosted { to: ClientId, run: RunId, app: String, space: SpaceId, file: Option<String> },
+    /// Start this run on a client.
+    StartHosted { to: ClientId, run: RunId },
 }
 
 /// A question that only one client sees.
@@ -31,20 +30,36 @@ pub enum Ask {
     /// Another client wants this app.
     GiveAway { window: WindowId, to: ClientId },
     /// The app is open elsewhere.
-    Elsewhere { app: String, file: Option<String>, run: RunId },
+    Elsewhere { run: RunId },
+}
+
+/// What to start.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Order {
+    /// Its entry in the launcher, or the name of a program that has none.
+    pub app: String,
+    /// Whoever it runs as.
+    #[serde(default)]
+    pub login: String,
+    pub file: Option<String>,
+    /// A command that someone typed, and the folder they were in.
+    #[serde(default)]
+    pub typed: Option<(Vec<String>, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     pub client: ClientId,
-    /// With a `#` and a number, if it has a profile of its own.
-    pub app: String,
+    #[serde(flatten)]
+    pub order: Order,
     pub space: SpaceId,
-    pub file: Option<String>,
     /// Where its first window goes, if it was somewhere before.
     pub rect: Option<Rect>,
     /// Who gets it once it has closed here.
     pub moving: Option<ClientId>,
+    /// The files it runs with.
+    #[serde(default)]
+    pub system: Option<Hash>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -57,9 +72,12 @@ pub struct Desk {
     pub runs: BTreeMap<RunId, Run>,
     /// What each native app shows, so it opens again after a restart.
     pub files: BTreeMap<InstanceId, Option<String>>,
-    /// Native apps that only admins may see and use.
+    /// Whose rights each native app has.
     #[serde(default)]
-    pub admin: BTreeSet<InstanceId>,
+    pub whose: BTreeMap<InstanceId, String>,
+    /// The login of each PC. The server fills this in.
+    #[serde(skip)]
+    pub logins: HashMap<ClientId, String>,
     pub prompts: Vec<Prompt>,
     /// Window sizes of native apps.
     #[serde(skip)]
@@ -72,7 +90,7 @@ const BAR: f32 = 34.0;
 /// The run of a shell on a PC. It has the icon and the name of the terminal.
 const OWN_SHELL: &str = "terminal#pc";
 
-/// The app of a run, without its profile.
+/// The app that lends a run its name and its icon.
 pub fn base(app: &str) -> &str {
     app.split_once('#').map_or(app, |p| p.0)
 }
@@ -101,6 +119,10 @@ impl Desk {
 
     fn online(&self, id: ClientId) -> bool {
         self.client(id).is_some_and(|c| c.online)
+    }
+
+    fn login(&self, id: ClientId) -> String {
+        self.logins.get(&id).cloned().unwrap_or_default()
     }
 
     fn name(&self, id: ClientId) -> String {
@@ -146,13 +168,25 @@ impl Desk {
     /// The device was removed for good.
     pub fn forget(&mut self, id: ClientId) -> Out {
         let mut out = self.leave(id);
-        for r in self.runs.iter().filter(|r| r.1.client == id).map(|r| *r.0).collect::<Vec<_>>() {
-            self.end(r, &mut out);
-        }
+        self.end_all(id, &mut out);
         self.state.clients.retain(|c| c.id != id);
         self.owners.retain(|_, c| *c != id);
         out.0.push(Change::ClientGone(id));
         out
+    }
+
+    /// Its apps run as someone else from now on, so those that run can't go on.
+    pub fn relogin(&mut self, id: ClientId, login: &str) -> Out {
+        let mut out: Out = Default::default();
+        self.logins.insert(id, login.into());
+        self.end_all(id, &mut out);
+        out
+    }
+
+    fn end_all(&mut self, id: ClientId, out: &mut Out) {
+        for r in self.runs.iter().filter(|r| r.1.client == id).map(|r| *r.0).collect::<Vec<_>>() {
+            self.end(r, out);
+        }
     }
 
     fn put_client(&mut self, c: Client, out: &mut Out) {
@@ -289,10 +323,10 @@ impl Desk {
                 if self.runs.get(&run).is_some_and(|r| r.client == by) {
                     let r = self.end(run, out);
                     if let Some(e) = error {
-                        let app = self.app_name(&r.app);
+                        let app = self.app_name(&r.order.app);
                         self.notice(&format!("{app} has stopped"), &e, out);
                     } else if let Some(to) = r.moving.filter(|to| self.online(*to)) {
-                        self.start(to, r.app, r.space, r.file, r.rect, out);
+                        self.start(to, r.order, r.space, r.rect, out);
                     }
                 }
             }
@@ -344,7 +378,7 @@ impl Desk {
         if let Some(i) = self.state.windows.iter().position(|w| w.id == id) {
             if let Content::Native(i) = self.state.windows.remove(i).content {
                 self.files.remove(&i);
-                self.admin.remove(&i);
+                self.whose.remove(&i);
             }
             self.prompts.retain(|p| !matches!(p.kind, Ask::GiveAway { window, .. } if window == id));
             out.0.push(Change::WindowGone(id));
@@ -405,7 +439,9 @@ impl Desk {
     // ---- Apps ---------------------------------------------------------------------------------------------------------
 
     fn launch(&mut self, by: ClientId, app: String, file: Option<String>, out: &mut Out) {
-        let Some(a) = self.state.apps.iter().find(|a| a.id == base(&app)).cloned() else {
+        let login = self.login(by);
+        let mine = |id: &str| crate::apps::owner(id).is_none_or(|o| o == login);
+        let Some(a) = self.state.apps.iter().find(|a| a.id == app && mine(&a.id)).cloned() else {
             return self.tell(by, "Not installed", &format!("There is no app called {}.", clean(&app)), out);
         };
         let Some(space) = self.client(by).map(|c| c.space) else { return };
@@ -417,12 +453,13 @@ impl Desk {
             let w = Window { id, space, app: a.id.clone(), title: a.name, content: Content::Native(instance), rect, z: self.top(), state: WindowState::Normal };
             self.state.windows.push(w.clone());
             self.files.insert(instance, file.clone());
+            self.whose.insert(instance, login);
             out.0.push(Change::Window(w));
-            out.1.push(Effect::StartNative { instance, app: a.id, file, by });
+            out.1.push(Effect::StartNative { instance, app: a.id, file });
             return self.focus(by, id, out);
         }
-        // An app has one state folder, so it runs in one place.
-        match self.runs.iter().find(|r| r.1.app == app).map(|r| (*r.0, r.1.client)) {
+        // Few programs can share their files with a second copy of themselves.
+        match self.runs.iter().find(|r| r.1.order.app == app && r.1.order.login == login).map(|r| (*r.0, r.1.client)) {
             Some((run, host)) if host == by => {
                 // Already here. If it has no window yet, it is still starting.
                 if let Some(w) = self.state.windows.iter().find(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run)).map(|w| w.id) {
@@ -431,19 +468,30 @@ impl Desk {
                 }
             }
             Some((run, host)) => {
-                let text = format!("{} is open on {}.", a.name, self.name(host));
+                let away = if self.online(host) { "" } else { ", which is not connected" };
+                let text = format!("{} is open on {}{away}.", a.name, self.name(host));
                 self.prompts.retain(|p| p.client != by || !matches!(p.kind, Ask::Elsewhere { .. }));
                 let id = self.id();
-                self.prompts.push(Prompt { id, client: by, text, kind: Ask::Elsewhere { app, file, run } });
+                self.prompts.push(Prompt { id, client: by, text, kind: Ask::Elsewhere { run } });
             }
-            None => self.start(by, app, space, file, None, out),
+            None => self.start(by, Order { app, login, file, typed: None }, space, None, out),
         }
     }
 
-    fn start(&mut self, to: ClientId, app: String, space: SpaceId, file: Option<String>, rect: Option<Rect>, out: &mut Out) {
+    fn start(&mut self, to: ClientId, order: Order, space: SpaceId, rect: Option<Rect>, out: &mut Out) {
         let run = self.id();
-        self.runs.insert(run, Run { client: to, app: app.clone(), space, file: file.clone(), rect, moving: None });
-        out.1.push(Effect::StartHosted { to, run, app, space, file });
+        self.runs.insert(run, Run { client: to, order, space, rect, moving: None, system: None });
+        out.1.push(Effect::StartHosted { to, run });
+    }
+
+    /// Starts a command that someone typed in a terminal, on the PC in front of them.
+    pub fn typed(&mut self, by: ClientId, command: Vec<String>, folder: String) -> Out {
+        let mut out: Out = Default::default();
+        let Some(space) = self.client(by).filter(|c| c.online).map(|c| c.space) else { return out };
+        let app = command.first().map_or("", |c| c.rsplit('/').next().unwrap_or(c)).replace('#', "");
+        let order = Order { app: clean(&app), login: self.login(by), file: None, typed: Some((command, folder)) };
+        self.start(by, order, space, None, &mut out);
+        out
     }
 
     /// A shell on that PC. The server only knows that there is a window.
@@ -451,7 +499,7 @@ impl Desk {
         let mut out: Out = Default::default();
         let Some(space) = self.client(c).filter(|c| c.online).map(|c| c.space) else { return out };
         let run = self.id();
-        self.runs.insert(run, Run { client: c, app: OWN_SHELL.into(), space, file: None, rect: None, moving: None });
+        self.runs.insert(run, Run { client: c, order: Order { app: OWN_SHELL.into(), login: self.login(c), ..Order::default() }, space, rect: None, moving: None, system: None });
         out.1.push(Effect::Send { to: c, message: ToClient::OpenShell { run } });
         out
     }
@@ -460,11 +508,13 @@ impl Desk {
     pub fn answer_elsewhere(&mut self, by: ClientId, prompt: u64, move_it: bool) -> Out {
         let mut out: Out = Default::default();
         let Some(i) = self.prompts.iter().position(|p| p.id == prompt && p.client == by) else { return out };
-        let Ask::Elsewhere { app, file, run } = self.prompts[i].kind.clone() else { return out };
+        let Ask::Elsewhere { run } = self.prompts[i].kind else { return out };
         self.prompts.remove(i);
         if !move_it {
-            let n = (2..).find(|n| !self.runs.values().any(|r| r.app == format!("{}#{n}", base(&app)))).unwrap();
-            self.launch(by, format!("{}#{n}", base(&app)), file, &mut out);
+            return out;
+        }
+        if self.runs.get(&run).is_some_and(|r| !self.online(r.client)) {
+            self.take(by, run, &mut out);
         } else if let Some(w) = self.state.windows.iter().find(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run)).map(|w| w.id) {
             self.move_here(by, w, &mut out);
         }
@@ -473,19 +523,17 @@ impl Desk {
 
     fn move_here(&mut self, by: ClientId, window: WindowId, out: &mut Out) {
         let Some(w) = self.state.window(window).cloned() else { return };
-        let Content::Hosted { client: host, .. } = w.content else { return };
-        if host == by {
-            return;
-        }
-        if let Content::Hosted { run, .. } = w.content
-            && self.runs.get(&run).is_some_and(|r| r.app == OWN_SHELL)
-        {
+        let Content::Hosted { client: host, run, .. } = w.content else { return };
+        let Some(r) = self.runs.get(&run).filter(|_| host != by) else { return };
+        if r.order.app == OWN_SHELL {
             return self.tell(by, "Not moved", &format!("It is a shell of {}, and stays there.", self.name(host)), out);
         }
-        if !self.online(host) {
-            // Its lease runs on until it expires, because that client may hold changes nobody else has seen.
-            let text = format!("{} is not connected. {} can move once it is back, or once that PC is removed on the server's page.", self.name(host), w.title);
+        if r.order.login != self.login(by) {
+            let text = format!("It runs as {}, and this PC is linked to {}.", r.order.login, self.login(by));
             return self.tell(by, "Not moved", &text, out);
+        }
+        if !self.online(host) {
+            return self.take(by, run, out);
         }
         if self.prompts.iter().any(|p| matches!(p.kind, Ask::GiveAway { window: x, .. } if x == window)) {
             return;
@@ -494,6 +542,13 @@ impl Desk {
         let id = self.id();
         self.prompts.push(Prompt { id, client: host, text, kind: Ask::GiveAway { window, to: by } });
         out.1.push(Effect::Send { to: host, message: ToClient::AskMove { window, who: self.name(by) } });
+    }
+
+    /// Starts an app here whose PC is gone. If that comes back, the app closes there.
+    fn take(&mut self, by: ClientId, run: RunId, out: &mut Out) {
+        let rect = self.state.windows.iter().find(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run)).map(|w| w.rect);
+        let r = self.end(run, out);
+        self.start(by, r.order, r.space, rect, out);
     }
 
     fn give(&mut self, window: WindowId, to: ClientId, out: &mut Out) {
@@ -511,7 +566,7 @@ impl Desk {
         if !(size.0.is_finite() && size.1.is_finite()) || self.state.windows.iter().any(|w| w.content == content) {
             return;
         }
-        let (space, app, before) = (r.space, r.app.clone(), r.rect.take());
+        let (space, app, before) = (r.space, r.order.app.clone(), r.rect.take());
         let size = (size.0.clamp(1.0, 20_000.0), size.1.clamp(1.0, 20_000.0));
         let rect = before.unwrap_or_else(|| self.spot(space, size));
         let title = if title.is_empty() { self.app_name(&app) } else { clean(&title) };
@@ -554,9 +609,9 @@ mod tests {
     use super::*;
 
     fn desk() -> Desk {
-        let mut d = Desk::default();
+        let mut d = Desk { logins: [(1, "kim".into()), (2, "kim".into()), (3, "alex".into())].into(), ..Desk::default() };
         for (id, native) in [("files", true), ("firefox", false)] {
-            d.state.apps.push(App { id: id.into(), name: id.to_uppercase(), summary: String::new(), icon: None, native, size: 0 });
+            d.state.apps.push(App { id: id.into(), name: id.to_uppercase(), summary: String::new(), icon: None, native });
         }
         d.join(1, "Desk PC", (1920, 1036), None, &[]);
         d.join(2, "Laptop", (1366, 724), None, &[]);
@@ -565,7 +620,7 @@ mod tests {
 
     fn launch(d: &mut Desk, by: ClientId) -> RunId {
         let (_, e) = d.act(by, Action::Launch { app: "firefox".into(), file: None });
-        let Effect::StartHosted { to, run, .. } = e[0] else { panic!("{e:?}") };
+        let Effect::StartHosted { to, run } = e[0] else { panic!("{e:?}") };
         assert_eq!(to, by);
         run
     }
@@ -628,7 +683,7 @@ mod tests {
         assert!(matches!(&e[..], [Effect::Send { to: 1, message: ToClient::StopApp { run: r } }] if *r == run));
         d.act(1, Action::Closed { window: w });
         let (_, e) = d.act(1, Action::Ended { run, error: None });
-        let Effect::StartHosted { to: 2, run: new, .. } = e[0] else { panic!("{e:?}") };
+        let Effect::StartHosted { to: 2, run: new } = e[0] else { panic!("{e:?}") };
         let w = open(&mut d, 2, new);
         assert_eq!(d.state.window(w).unwrap().rect.x, 7.0);
     }
@@ -642,7 +697,33 @@ mod tests {
         assert!(c.is_empty() && e.is_empty());
         let p = d.prompts[0].id;
         let (_, e) = d.answer_elsewhere(2, p, false);
-        assert!(matches!(&e[0], Effect::StartHosted { to: 2, app, .. } if app == "firefox#2"));
+        assert!(e.is_empty() && d.prompts.is_empty());
+        // Someone else has their own.
+        d.join(3, "Tablet", (800, 600), None, &[]);
+        let other = launch(&mut d, 3);
+        assert_eq!(d.runs[&other].order.login, "alex");
+        let w = d.state.windows[0].id;
+        assert!(d.act(3, Action::MoveHere { window: w }).1.is_empty(), "it would open with other files");
+        // Its PC is gone, and nobody can be asked there.
+        d.leave(1);
+        d.act(2, Action::Launch { app: "firefox".into(), file: None });
+        let p = d.prompts[0].id;
+        let (_, e) = d.answer_elsewhere(2, p, true);
+        assert!(matches!(e[..], [Effect::StartHosted { to: 2, .. }]), "{e:?}");
+        assert_eq!(d.join(1, "Desk PC", (1920, 1036), None, &[run]).1, [run]);
+    }
+
+    #[test]
+    fn apps_in_a_home_folder_are_for_its_login() {
+        let mut d = desk();
+        d.join(3, "Tablet", (800, 600), None, &[]);
+        d.state.apps.push(App { id: "alex/game".into(), name: "Game".into(), summary: String::new(), icon: None, native: false });
+        let go = |by| Action::Launch { app: if by == 3 || by == 1 { "alex/game".into() } else { String::new() }, file: None };
+        assert!(d.act(1, go(1)).1.is_empty());
+        assert_eq!(d.act(3, go(3)).1.len(), 1);
+        let (_, e) = d.typed(1, vec!["./Tool.AppImage".into(), "-x".into()], "/home/kim".into());
+        let Effect::StartHosted { run, .. } = e[0] else { panic!() };
+        assert_eq!((d.runs[&run].order.app.as_str(), d.runs[&run].order.login.as_str()), ("Tool.AppImage", "kim"));
     }
 
     #[test]

@@ -28,8 +28,6 @@ pub struct Config {
     pub user: Option<u32>,
     /// How much programs may take, if that was said.
     pub cache: Option<u64>,
-    pub fill: u64,
-    pub sync: u64,
 }
 
 impl Config {
@@ -51,8 +49,6 @@ impl Config {
             token: env("token").or(boot("token")),
             user: if root { Some(env("user").and_then(|u| u.parse().ok()).unwrap_or(1000)) } else { None },
             cache: gb("cache_gb"),
-            fill: gb("fill_gb").unwrap_or(3 << 30),
-            sync: env("sync_seconds").and_then(|v| v.parse().ok()).unwrap_or(10),
             session: env("session").is_some(),
             programs: env("programs").map_or_else(|| data.clone(), PathBuf::from),
             storage: env("storage").map(|s| storage(&s)),

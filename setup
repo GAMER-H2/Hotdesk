@@ -1,7 +1,13 @@
 #!/bin/sh
-# Makes .env, with a secret that lets the virtual PCs in and a password for the pages. Shows the password.
+# Makes .env, with a login for the server and its password, and a secret that lets the virtual PCs in. Shows the login.
+#
+#   ./setup [LOGIN]      by default, the login has your name here
 cd "$(dirname "$0")" || exit 1
 umask 077
 random() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
 [ -f .env ] || printf 'HOTDESK_TOKEN=%s\nPASSWORD=%s-%s-%s\n' "$(random 16)" "$(random 2)" "$(random 2)" "$(random 2)" > .env
-sed -n 's/^PASSWORD=/Password: /p' .env
+name=${1:-$(id -un)}
+[ "$name" != root ] || name=hotdesk
+grep -q '^LOGIN=' .env || printf 'LOGIN=%s\n' "$name" >> .env
+sed -n 's/^LOGIN=/Login:    /p; s/^PASSWORD=/Password: /p' .env
+echo "If you have changed the password since, that one counts."

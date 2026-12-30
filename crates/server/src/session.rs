@@ -2,15 +2,15 @@
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use dmfl_sdk::scene::{Down, Up, decode, encode};
-use hotdesk_store::{Release, Store};
+use hotdesk_store::pack;
 use lift::{
     auth::{self, Side},
     quinn::{Connection, RecvStream, SendStream},
@@ -20,13 +20,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::{
-    catalog::Catalog,
+    apps::Apps,
     desk::{Desk, Effect},
-    home::Home,
+    disk::{load, store},
+    homes::Homes,
+    logins,
     native::{After, Ask, Natives, Resized, Running, ShellState, poster},
     pcs::Known,
-    state::{Leftover, States, load, store},
-    web::Cmd,
+    system::System,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,12 +36,20 @@ pub struct Device {
     pub name: String,
     pub approved: bool,
     pub seen: i64,
-    /// May use `sudo` in the terminal, and change the apps on the server.
+    /// Who it is on the server: whose home folder it sees, and whose rights it has.
     #[serde(default)]
-    pub admin: bool,
+    pub login: Option<String>,
     /// How its monitors are to be used.
     #[serde(default)]
     pub display: Display,
+}
+
+/// Whether a PC may come in.
+enum Entry {
+    Pending,
+    /// It may, but not yet, and this is why.
+    Refused(&'static str),
+    In(ClientId, Login),
 }
 
 pub struct Server {
@@ -54,12 +63,11 @@ pub struct Server {
     /// Those that are here and have told what they have.
     pub pcs: Mutex<BTreeMap<ClientId, Known>>,
     pub natives: Natives,
-    pub home: Arc<Home>,
-    pub store: Store,
-    pub states: States,
-    pub catalog: Catalog,
-    /// Imports that run now, and what they are doing.
-    pub jobs: Mutex<BTreeMap<String, String>>,
+    pub homes: Homes,
+    pub system: System,
+    pub apps: Apps,
+    /// Held while an app is about to use a version of the system that nobody else may be using.
+    starting: Mutex<()>,
     /// The desk differs from what is on disk.
     unsaved: tokio::sync::Notify,
     pub weak: std::sync::Weak<Server>,
@@ -67,16 +75,20 @@ pub struct Server {
 
 impl Server {
     pub fn open(data: PathBuf, name: String, token: Option<String>) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(&data)?;
+        crate::init::private(&data)?;
         let me = Identity::load_or_create(&data)?;
-        let home = Arc::new(Home::open(data.join("home"), data.join("versions"))?);
-        let natives = Natives::new(home.clone())?;
-        let store_ = Store::open(&data.join("chunks"))?;
-        let states = States::open(data.join("state.json"))?;
-        let catalog = Catalog::open(data.clone())?;
-        let devices = load(&data.join("devices.json"))?;
+        let natives = Natives::new()?;
+        let system = System::open(data.join("system"), Path::new("/"))?;
+        let devices: BTreeMap<String, Device> = load(&data.join("devices.json"))?;
         let mut desk: Desk = load(&data.join("desk.json"))?;
         let again = desk.wake();
+        desk.logins = devices.values().filter_map(|d| Some((d.client, d.login.clone()?))).collect();
+        let homes = Homes::default();
+        for (run, r) in &desk.runs {
+            if let Some(l) = logins::find(&r.order.login) {
+                homes.begin(*run, r.client, l);
+            }
+        }
         let s = Arc::new_cyclic(|weak| Self {
             name,
             me,
@@ -86,11 +98,10 @@ impl Server {
             devices: Mutex::new(devices),
             pcs: Mutex::default(),
             natives,
-            home,
-            store: store_,
-            states,
-            catalog,
-            jobs: Mutex::default(),
+            homes,
+            system,
+            apps: Apps::default(),
+            starting: Mutex::default(),
             unsaved: tokio::sync::Notify::new(),
             weak: weak.clone(),
             data,
@@ -112,11 +123,36 @@ impl Server {
                 s.save();
             }
         });
+        let s = self.clone();
+        std::thread::spawn(move || s.watch());
         loop {
             // The clock.
             let left = 60 - chrono::Utc::now().timestamp() % 60;
             tokio::time::sleep(Duration::from_secs(left as u64)).await;
             self.refresh_shells();
+        }
+    }
+
+    /// Notices apps and logins that come and go, and reads new files before someone waits for them.
+    fn watch(&self) {
+        let look = || {
+            let all = logins::all();
+            let files = ["/etc/passwd", "/etc/group", "/usr/bin", "/usr/lib"].map(PathBuf::from);
+            let when: Vec<_> = crate::apps::places(&all).into_iter().chain(files).map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).collect();
+            (all, when)
+        };
+        let mut before = None;
+        loop {
+            let now = look();
+            // Whatever pacman does is only of interest once it is done.
+            if before.as_ref() != Some(&now) && !crate::system::busy() {
+                self.refresh_apps();
+                if let Err(e) = self.system.now() {
+                    tracing::error!("reading the system: {e:#}");
+                }
+                before = Some(now);
+            }
+            std::thread::sleep(Duration::from_secs(2));
         }
     }
 
@@ -129,10 +165,10 @@ impl Server {
 
     /// Takes the list of apps over into the desk.
     pub fn refresh_apps(&self) {
+        self.apps.refresh(&logins::all());
         let native = self.natives.catalog();
-        let hosted = self.catalog.list(&self.store);
         let sizes = native.iter().map(|(a, s)| (a.id.clone(), *s)).collect();
-        let mut apps: Vec<App> = native.into_iter().map(|a| a.0).chain(hosted.into_iter().map(|a| a.0)).collect();
+        let mut apps: Vec<App> = native.into_iter().map(|a| a.0).chain(self.apps.list()).collect();
         apps.sort_by_key(|a| a.name.to_lowercase());
         self.change(0, 0, |d| {
             d.sizes = sizes;
@@ -149,7 +185,12 @@ impl Server {
     pub fn change(&self, by: ClientId, op: OpId, f: impl FnOnce(&mut Desk) -> (Vec<Change>, Vec<Effect>)) {
         let effects = {
             let mut d = self.desk.lock().unwrap();
+            let runs = d.runs.len();
             let (changes, effects) = f(&mut d);
+            self.homes.keep(|r| d.runs.contains_key(r));
+            if d.runs.len() < runs {
+                self.prune();
+            }
             let quiet = changes.is_empty();
             if !quiet {
                 d.state.seq += 1;
@@ -213,26 +254,88 @@ impl Server {
 
     fn effect(&self, e: Effect) {
         match e {
-            Effect::StartNative { instance, app, file, by } => {
-                if app == "terminal" && self.is_admin(by) {
-                    self.desk.lock().unwrap().admin.insert(instance);
-                }
-                self.start_native(instance, &app, file)
-            }
+            Effect::StartNative { instance, app, file } => self.start_native(instance, &app, file),
             Effect::StopNative { instance } => self.natives.stop(instance),
             Effect::Send { to, message } => self.send(to, message),
-            Effect::StartHosted { to, run, app, space, file } => match self.catalog.current(crate::desk::base(&app)) {
-                Some(release) => self.send(to, ToClient::StartApp(StartApp { run, app, release, space, file })),
-                None => self.act(to, 0, Action::Ended { run, error: Some("It is not installed any more.".into()) }),
-            },
+            Effect::StartHosted { to, run } => {
+                let s = self.weak.clone();
+                // Something may have been installed just now, which takes a moment to read.
+                std::thread::spawn(move || {
+                    if let Some(s) = s.upgrade()
+                        && let Err(e) = s.start_hosted(to, run)
+                    {
+                        s.act(to, 0, Action::Ended { run, error: Some(format!("{e:#}")) });
+                    }
+                });
+            }
         }
+    }
+
+    fn start_hosted(&self, to: ClientId, run: RunId) -> Result<()> {
+        let get = || self.desk.lock().unwrap().runs.get(&run).cloned();
+        let Some(r) = get() else { return Ok(()) };
+        let login = logins::find(&r.order.login).context("Its login is gone.")?;
+        let (command, folder) = match &r.order.typed {
+            Some((c, f)) => (c.clone(), Some(f.clone())),
+            None => {
+                let p = self.apps.get(&r.order.app).context("It is not installed any more.")?;
+                // Paths of documents are written as seen from the home folder.
+                let file = r.order.file.as_ref().map(|f| Path::new(&login.home).join(f).to_string_lossy().into_owned());
+                (p.command(file.as_deref()), p.folder)
+            }
+        };
+        let _turn = self.starting.lock().unwrap();
+        let system = self.system.now()?;
+        {
+            let mut d = self.desk.lock().unwrap();
+            // It may be over before it began.
+            let Some(r) = d.runs.get_mut(&run) else { return Ok(()) };
+            r.system = Some(system);
+            self.homes.begin(run, to, login.clone());
+        }
+        self.send(to, ToClient::StartApp(StartApp { run, app: r.order.app, system, command, folder, login, space: r.space }));
+        Ok(())
+    }
+
+    /// Forgets old files of the system that no app uses any more.
+    fn prune(&self) {
+        let s = self.weak.clone();
+        std::thread::spawn(move || {
+            let Some(s) = s.upgrade() else { return };
+            let _turn = s.starting.lock().unwrap();
+            let used: HashSet<Hash> = s.desk.lock().unwrap().runs.values().filter_map(|r| r.system).collect();
+            if let Err(e) = s.system.prune(&used) {
+                tracing::warn!("forgetting old files: {e:#}");
+            }
+        });
+    }
+
+    /// Starts something that was typed in a terminal, on the PC of whoever typed it.
+    pub fn typed(&self, uid: u32, window: Option<InstanceId>, command: Vec<String>, folder: String) -> Result<String> {
+        let login = logins::all().into_iter().find(|l| l.uid == uid).context("run this as the login of your PC, without sudo")?;
+        let last = window.and_then(|w| self.natives.get(w)).map(|r| r.last.load(std::sync::atomic::Ordering::Relaxed));
+        let to = {
+            let d = self.desk.lock().unwrap();
+            let here = |c: &ClientId| d.client(*c).is_some_and(|c| c.online) && d.logins.get(c) == Some(&login.name);
+            let any = || d.state.clients.iter().map(|c| c.id).find(here);
+            last.filter(here).or_else(any).with_context(|| format!("no PC of {} is here", login.name))?
+        };
+        anyhow::ensure!(!command.is_empty(), "there is no command");
+        self.change(to, 0, |d| d.typed(to, command, folder));
+        Ok(self.desk.lock().unwrap().client(to).map(|c| c.name.clone()).unwrap_or_default())
     }
 
     // ---- Native apps --------------------------------------------------------------------------------------------------
 
     fn start_native(&self, i: InstanceId, app: &str, file: Option<String>) {
-        let admin = self.desk.lock().unwrap().admin.contains(&i);
-        match self.natives.start(i, app, file, admin, poster(self.weak.clone(), i)) {
+        let login = {
+            let mut d = self.desk.lock().unwrap();
+            // From before there were logins.
+            let first = || logins::first().map(|l| l.name).unwrap_or_default();
+            logins::find(d.whose.entry(i).or_insert_with(first))
+        };
+        let started = login.context("its login is gone").and_then(|l| self.natives.start(i, app, file, l, poster(self.weak.clone(), i)));
+        match started {
             Ok(a) => self.after(i, a),
             Err(e) => self.notice("An app could not start", &format!("{app}: {e:#}")),
         }
@@ -278,7 +381,6 @@ impl Server {
                         self.mention("No shell", "This PC can't open a shell of its own. Update Hotdesk on it first.");
                     }
                 }
-                Ask::Apps(by, cmd) => self.apps_by(by, cmd),
                 Ask::Elsewhere { by, prompt, move_it } => self.change(by, 0, |d| d.answer_elsewhere(by, prompt, move_it)),
                 Ask::Remember(file) => {
                     let mut d = self.desk.lock().unwrap();
@@ -307,11 +409,10 @@ impl Server {
 
     pub fn refresh_shells(&self) {
         let pcs = self.pcs.lock().unwrap().values().cloned().collect();
-        let jobs = self.jobs.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let s = {
             let d = self.desk.lock().unwrap();
-            let runs = d.runs.values().map(|r| (r.app.clone(), r.client)).collect();
-            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, pcs, jobs, server: self.name.clone(), time: chrono::Local::now() })
+            let runs = d.runs.values().map(|r| (r.order.app.clone(), r.client, r.order.login.clone())).collect();
+            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, logins: d.logins.clone(), pcs, server: self.name.clone(), time: chrono::Local::now() })
         };
         for c in s.desk.clients.iter().filter(|c| c.online) {
             for w in Shell::ALL {
@@ -339,53 +440,50 @@ impl Server {
     }
 
     /// Lets a PC in, by its code or the start of its ID.
-    pub fn approve(&self, which: &str) -> Result<String> {
+    pub fn approve(&self, which: &str, login: &str) -> Result<String> {
+        logins::find(login).with_context(|| format!("there is no login {login}"))?;
         let key = which.to_lowercase().replace('-', "");
         let mut all = self.devices.lock().unwrap();
         let mut found = all.iter_mut().filter(|d| key.len() >= 8 && d.0.starts_with(&key));
         let (Some((_, d)), None) = (found.next(), found.next()) else { bail!("no PC has the code {which}") };
-        d.approved = true;
-        let name = d.name.clone();
+        (d.approved, d.login) = (true, Some(login.into()));
+        let (client, name) = (d.client, d.name.clone());
         self.save_devices(&all);
+        drop(all);
+        self.desk.lock().unwrap().logins.insert(client, login.into());
         Ok(name)
     }
 
-    pub fn is_admin(&self, c: ClientId) -> bool {
-        self.devices.lock().unwrap().values().any(|d| d.client == c && d.approved && d.admin)
+    /// Whether a PC sees what is in a window of this login. Someone who may use `sudo` can see everything anyway.
+    fn may_see(&self, c: ClientId, owner: &str) -> bool {
+        let mine = self.desk.lock().unwrap().logins.get(&c).cloned();
+        mine.is_some_and(|m| m == owner || logins::is_admin(&m))
     }
 
-    /// Makes a PC an admin, or an ordinary one again. It counts at once, also for windows that are open.
-    pub fn set_admin(&self, id: &str, on: bool) -> Result<String> {
+    /// Makes a PC belong to another login. Its apps close, because they have the files of the one before.
+    pub fn link(&self, id: &str, login: &str) -> Result<String> {
+        logins::find(login).with_context(|| format!("there is no login {login}"))?;
         let (c, name) = {
             let mut all = self.devices.lock().unwrap();
             let d = all.get_mut(id).filter(|d| d.approved).context("no such PC")?;
-            d.admin = on;
+            d.login = Some(login.into());
             let r = (d.client, d.name.clone());
             self.save_devices(&all);
             r
         };
-        // What it may see was decided when each window was opened. It is back within a second, and then all of that is
-        // decided anew.
-        if let Some((conn, _)) = self.links.lock().unwrap().get(&c) {
-            conn.close(3u32.into(), b"changed");
-        }
+        self.change(0, 0, |d| d.relogin(c, login));
+        self.reconnect(|x| x == c);
         Ok(name)
     }
 
-    /// Installs, updates or removes an app for someone at a PC.
-    fn apps_by(&self, by: ClientId, cmd: Cmd) {
-        if !self.is_admin(by) {
-            return self.mention("Not allowed", "Only admins can change apps. Make this PC one on the server's page.");
-        }
-        let s = self.weak.clone();
-        // Installing takes minutes.
-        std::thread::spawn(move || {
-            let Some(s) = s.upgrade() else { return };
-            if let Err(e) = crate::web::run(&s, cmd) {
-                s.notice("That didn't work", &format!("{e:#}"));
+    /// What a PC may see was decided when each window was opened. It is back within a second, and then all of that is
+    /// decided anew.
+    pub fn reconnect(&self, which: impl Fn(ClientId) -> bool) {
+        for (c, (conn, _)) in self.links.lock().unwrap().iter() {
+            if which(*c) {
+                conn.close(3u32.into(), b"changed");
             }
-            s.refresh_shells();
-        });
+        }
     }
 
     /// Locks a PC out, at once.
@@ -400,11 +498,11 @@ impl Server {
             conn.close(2u32.into(), b"revoked");
         }
         self.change(0, 0, |x| x.forget(d.client));
-        Ok(self.states.forget(d.client)?)
+        Ok(())
     }
 
     /// Whether this PC may come in, and its number.
-    fn admit(&self, who: DeviceId, h: &Hello) -> Option<ClientId> {
+    fn admit(&self, who: DeviceId, h: &Hello) -> Entry {
         let proven = self.token.as_ref().is_some_and(|t| h.proof.is_some_and(|p| auth::proof_matches(&p, &auth::enrol_proof(t, Side::Client, who, self.me.id()))));
         let mut all = self.devices.lock().unwrap();
         let next = all.values().map(|d| d.client).max().unwrap_or(0) + 1;
@@ -416,9 +514,16 @@ impl Server {
         let name: String = h.name.chars().filter(|c| !c.is_control()).take(40).collect();
         let d = all.entry(who.hex()).or_insert(Device { client: next, ..Default::default() });
         d.approved |= proven;
-        d.seen = crate::state::now();
+        if proven && d.login.is_none() {
+            d.login = logins::first().map(|l| l.name);
+        }
+        d.seen = crate::disk::now();
         d.name = if name.trim().is_empty() { "PC".into() } else { name };
-        let r = d.approved.then_some(d.client);
+        let r = match d.login.as_deref().and_then(logins::find) {
+            _ if !d.approved => Entry::Pending,
+            None => Entry::Refused("it belongs to no login. Choose one for it on the server's page"),
+            Some(l) => Entry::In(d.client, l),
+        };
         self.save_devices(&all);
         r
     }
@@ -451,24 +556,26 @@ impl Server {
             anyhow::Ok(())
         };
         let Some(version) = negotiate(VERSIONS, h.versions) else {
-            let reason = format!("it speaks LIFT {} to {}, and the server {} to {}", h.versions.0, h.versions.1, VERSIONS.0, VERSIONS.1);
-            return refuse(tx, ToClient::Refused { reason }).await;
+            let old = h.versions.1 < VERSIONS.0;
+            let reason = if old { "its Hotdesk is older than that of the server. Update it with the line on the server's page" } else { "its Hotdesk is newer than that of the server. Update the server" };
+            tracing::info!("{} has another version of Hotdesk", h.name);
+            return refuse(tx, ToClient::Refused { reason: reason.into() }).await;
         };
-        let Some(me) = self.admit(who, &h) else {
-            tracing::info!("{} asks to join, with code {}", h.name, who.code());
-            return refuse(tx, ToClient::Pending { code: who.code() }).await;
+        let (me, login) = match self.admit(who, &h) {
+            Entry::In(c, l) => (c, l),
+            Entry::Refused(why) => return refuse(tx, ToClient::Refused { reason: why.into() }).await,
+            Entry::Pending => {
+                tracing::info!("{} asks to join, with code {}", h.name, who.code());
+                return refuse(tx, ToClient::Pending { code: who.code() }).await;
+            }
         };
-        tracing::info!("{} is here, from {}", h.name, conn.remote_address());
-        self.natives.start_shell(me, Arc::new(|_| {}))?;
+        tracing::info!("{} is here as {}, from {}", h.name, login.name, conn.remote_address());
+        self.natives.start_shell(me, &login, Arc::new(|_| {}))?;
         let (out, mut from) = unbounded_channel();
-        // Runs whose lease went to someone else can't go on.
-        let (held, dead): (Vec<_>, Vec<_>) = h.running.iter().partition(|r| r.lease.is_none_or(|l| self.states.holds(me, l, r.run)));
-        let runs: Vec<RunId> = held.iter().map(|r| r.run).collect();
-        self.states.settle(me, &runs);
-        let mut lost: Vec<RunId> = dead.iter().map(|r| r.run).collect();
+        let runs: Vec<RunId> = h.running.iter().map(|r| r.run).collect();
         self.change(me, 0, |d| {
-            let (o, l) = d.join(me, &h.name, h.screen, h.space, &runs);
-            lost.extend(l);
+            d.logins.insert(me, login.name.clone());
+            let (o, lost) = d.join(me, &h.name, h.screen, h.space, &runs);
             // The state it starts from, and its place in the queue for everything after that. Others hear of it as usual.
             let mut desk = d.state.clone();
             desk.seq += 1;
@@ -476,7 +583,7 @@ impl Server {
             let w = Welcome { version, features: FEATURES.iter().filter(|f| h.features.iter().any(|x| x == *f)).map(|f| f.to_string()).collect(), you: me, server: self.name.clone(), proof, desk };
             let _ = out.send(ToClient::Welcome(Box::new(w)));
             // Also if there are none: the client keeps its apps paused until it knows.
-            let _ = out.send(ToClient::LostRuns { runs: lost.clone() });
+            let _ = out.send(ToClient::LostRuns { runs: lost });
             let old = self.links.lock().unwrap().insert(me, (conn.clone(), out.clone()));
             // It tells again what it has.
             self.pcs.lock().unwrap().remove(&me);
@@ -530,8 +637,6 @@ impl Server {
         };
         // Unless it is back already, on a newer connection.
         if current {
-            self.home.left(me);
-            self.states.presence(me, false);
             self.change(0, 0, |d| d.leave(me));
             Shell::ALL.iter().for_each(|x| self.natives.stop(x.instance(me)));
         }
@@ -547,7 +652,13 @@ impl Server {
                     bail!("the shell of another PC");
                 }
                 let mut app = self.starting(instance).await.context("no such app")?;
-                let locked = self.desk.lock().unwrap().admin.contains(&instance) && !self.is_admin(me);
+                let owner = {
+                    let d = self.desk.lock().unwrap();
+                    // Settings are about PCs, and nobody's own.
+                    let private = d.state.windows.iter().any(|w| w.content == Content::Native(instance) && w.app != "settings");
+                    d.whose.get(&instance).filter(|_| private).cloned()
+                };
+                let locked = owner.is_some_and(|o| !self.may_see(me, &o));
                 if locked {
                     app = self.natives.locked.clone();
                 }
@@ -562,9 +673,9 @@ impl Server {
                 let reader = async {
                     while let Some(Frame(b)) = wire::recv_opt(&mut rx).await? {
                         match decode(&b)? {
-                            // Pictures come from the chunk store, not from the app.
+                            // Pictures don't come from the app.
                             Up::Blob { hash } => {
-                                if let Ok(data) = self.store.read(&Hash(hash)) {
+                                if let Some(data) = self.apps.icon(&Hash(hash)) {
                                     let _ = out.send(encode(&Down::Blob { hash, data }));
                                 }
                             }
@@ -589,16 +700,16 @@ impl Server {
                         anyhow::ensure!(list.len() <= 4096, "too many chunks at once");
                         for hash in list {
                             let s = self.clone();
-                            let r = tokio::task::spawn_blocking(move || s.store.read_zstd(&hash)).await?;
+                            let r = tokio::task::spawn_blocking(move || s.system.chunk(&hash).map(|d| pack(&d))).await?;
                             match r {
-                                Ok(zstd) => wire::send(&mut tx, &Response::Chunk { hash, zstd }).await?,
-                                Err(_) => return wire::send(&mut tx, &Response::Error(Failure::NotFound)).await,
+                                Some(zstd) => wire::send(&mut tx, &Response::Chunk { hash, zstd: zstd? }).await?,
+                                None => return wire::send(&mut tx, &Response::Error(Failure::NotFound)).await,
                             }
                         }
                     }
                     r => {
-                        let (s, name) = (self.clone(), name.to_string());
-                        let a = tokio::task::spawn_blocking(move || s.answer(me, &name, r)).await?;
+                        let s = self.clone();
+                        let a = tokio::task::spawn_blocking(move || s.answer(me, r)).await?;
                         wire::send(&mut tx, &a).await?;
                     }
                 }
@@ -608,59 +719,17 @@ impl Server {
         }
     }
 
-    fn answer(&self, me: ClientId, name: &str, r: Request) -> Response {
-        let other = |e: anyhow::Error| Response::Error(Failure::Other(format!("{e:#}")));
+    fn answer(&self, me: ClientId, r: Request) -> Response {
         match r {
-            Request::Blob(h) => self.store.read(&h).map_or(Response::Error(Failure::NotFound), Response::Blob),
+            Request::Blob(h) => self.apps.icon(&h).or_else(|| self.system.list(&h)).map_or(Response::Error(Failure::NotFound), Response::Blob),
             Request::Chunks(_) => Response::Error(Failure::Denied),
-            Request::Trace { release, .. } => Response::Hashes(self.catalog.trace(&release)),
-            Request::PutTrace { release, chunks, .. } => self.catalog.put_trace(&self.store, &release, chunks).map_or_else(other, |_| Response::Ok),
-            Request::Missing(l) => Response::Hashes(l.into_iter().filter(|h| !self.store.has(h)).collect()),
-            Request::PutChunk { hash, zstd } => self.store.put_zstd(&hash, &zstd, true).map_or_else(other, |_| Response::Ok),
-            Request::Lease { app, run } => {
-                // Only for a run the server has started there.
-                if !self.desk.lock().unwrap().runs.get(&run).is_some_and(|r| r.client == me && r.app == app) {
-                    return Response::Error(Failure::Denied);
-                }
-                let who = |c| self.desk.lock().unwrap().client(c).map_or("another PC".into(), |c| c.name.clone());
-                match self.states.lease(me, who, &app, run) {
-                    Ok((lease, version, manifest)) => Response::Lease { lease, version, manifest },
-                    Err(e) => Response::Error(e),
-                }
-            }
-            Request::Commit { lease, base, manifest, release } => self.states.commit(&self.store, me, lease, base, &manifest, release).map_or_else(Response::Error, Response::Version),
-            Request::Leftover { app, base, manifest } => match self.states.leftover(&self.store, me, &app, base, &manifest) {
-                Ok(Leftover::Merged(v)) => Response::Version(v),
-                Ok(Leftover::Kept) => {
-                    self.notice(
-                        &format!("Two versions of the data of {}", crate::desk::base(&app)),
-                        &format!("{name} had changes that never reached the server, and there are newer ones. Both are kept. Choose one on the server's page."),
-                    );
-                    Response::Conflict { path: app }
-                }
-                Err(e) => Response::Error(e),
+            Request::Trace { app } => Response::Hashes(self.system.trace(&app)),
+            Request::PutTrace { app, chunks } => match self.system.put_trace(&app, &chunks) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(Failure::Other(format!("{e:#}"))),
             },
-            Request::Doc(d) => {
-                let writes = matches!(d, DocRequest::Write { .. });
-                let r = self.home.answer(me, name, d);
-                if let (true, Response::Conflict { path }) = (writes, &r) {
-                    self.notice("A file was changed in two places", &format!("Both are kept. The one from {name} is {path}."));
-                }
-                r
-            }
+            Request::Home { run, op, what } => self.homes.answer(me, run, op, what),
         }
-    }
-
-    pub fn publish(&self, r: &Release) -> Result<()> {
-        self.catalog.publish(&self.store, &self.me, r)?;
-        self.refresh_apps();
-        Ok(())
-    }
-
-    pub fn collect(&self) -> Result<(u64, u64)> {
-        let (blobs, mut manifests) = self.catalog.live(&self.store)?;
-        manifests.extend(self.states.live());
-        crate::catalog::collect(&self.store, blobs, &manifests)
     }
 
     pub fn is_online(&self, c: ClientId) -> bool {
