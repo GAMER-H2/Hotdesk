@@ -1,27 +1,11 @@
 //! Ordinary Linux apps: they run on one PC, and take their data along when they move.
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, process::Command, time::Duration};
 
 use hotdesk_rig::*;
 
 fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
-}
-
-/// A terminal as an app, with this machine's own files as its runtime.
-fn package(dir: &Path) -> String {
-    let p = dir.join("package");
-    std::fs::create_dir_all(p.join("files/bin")).unwrap();
-    std::fs::write(p.join("files/bin/begin"), "#!/bin/sh\nread x < /app/share/note\necho \"$x\" >> $HOME/starts\nexec foot -o colors-dark.background=402010 -T \"Shell\" sh\n").unwrap();
-    std::fs::set_permissions(p.join("files/bin/begin"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::create_dir_all(p.join("files/share")).unwrap();
-    std::fs::write(p.join("files/share/note"), "started\n").unwrap();
-    // Some weight, so that it doesn't fit into one chunk.
-    let mut x = 1u64;
-    let noise: Vec<u8> = (0..3_000_000).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 40) as u8 }).collect();
-    std::fs::write(p.join("files/share/noise"), noise).unwrap();
-    std::fs::write(p.join("hotdesk.json"), r#"{"id":"test.Shell","name":"Shell","version":"1","command":["begin"],"app":"files","permissions":["documents"]}"#).unwrap();
-    p.to_str().unwrap().into()
 }
 
 /// Files of the newest version of the app's data, as the server has it.
@@ -151,4 +135,37 @@ fn an_x11_app_runs() {
     a.to(r.x + 150.0, r.y + 80.0);
     a.text("\n");
     until("the key", || std::fs::read(s.home().join("typed")).ok().filter(|t| t == b"typed\n"));
+}
+
+#[test]
+fn programs_stay_on_the_drive_if_they_may() {
+    let dir = folder();
+    let s = Server::new(dir.path());
+    s.run(&["import", &package(dir.path())]);
+    let drive = dir.path().join("drive");
+    let env = [("HOTDESK_SESSION", "1"), ("HOTDESK_STORAGE", "keep"), ("HOTDESK_CACHE_GB", "1"), ("HOTDESK_FILL_GB", "0"), ("HOTDESK_PROGRAMS", drive.to_str().unwrap())];
+    let mut a = Pc::with(&s, "Desk PC", (1280, 720), &env);
+    a.live();
+    let open = |a: &mut Pc, note: &str| {
+        a.launch("shell");
+        let (_, r) = a.wait_window("Shell");
+        pause(600);
+        a.click(r.x + 100.0, r.y + 100.0);
+        a.text(&format!("cmp /app/share/noise /app/share/noise; echo my-{note}-secret > data; echo x > Files/Documents/{note}\n"));
+        until("the app to have done it", || s.home().join("Documents").join(note).exists().then_some(()));
+        a.status()["chunks"][0].as_u64().unwrap()
+    };
+    let first = open(&mut a, "one");
+    assert!(first > 0, "{first} chunks came from the server");
+    pause(1500);
+    // Everything in memory is gone after logging out.
+    a.leave();
+    std::fs::remove_dir_all(a.dir.join("data")).unwrap();
+    let all = Command::new("grep").args(["-rlE", "my-one-secret|user-dirs"]).arg(&drive).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&all.stdout), "", "nothing of the user is on the drive");
+    a.start(&env);
+    a.live();
+    let again = open(&mut a, "two");
+    println!("  chunks from the server: {first}, then {again}");
+    assert_eq!(again, 0, "all of it was on the drive");
 }

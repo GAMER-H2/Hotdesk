@@ -3,10 +3,12 @@
 use std::{any::Any, collections::BTreeSet, sync::Arc};
 
 use dmfl_sdk::{Cx, Logic, scene::Value};
-use lift::{ClientId, Content, Display, Mode, SoundChange};
+use lift::{ClientId, Content, Display, Mode, SoundChange, Storage};
 
 use super::{Ask, ShellState, Sys};
-use crate::pcs::{Known, PcAsk};
+use crate::{pcs::{Known, PcAsk}, web::Cmd};
+
+const STORAGE: [(&str, Storage); 3] = [("memory", Storage::Memory), ("session", Storage::Session), ("keep", Storage::Keep)];
 
 struct Settings {
     sys: Sys,
@@ -39,6 +41,13 @@ fn hertz(rate: u32) -> String {
     }
 }
 
+fn bytes(n: u64) -> String {
+    match n {
+        1_000_000_000.. => format!("{:.1} GB", n as f64 / 1e9),
+        _ => format!("{} MB", n / 1_000_000),
+    }
+}
+
 impl Settings {
     fn known(&self) -> Option<&Known> {
         self.now.as_ref()?.pcs.iter().find(|p| Some(p.client) == self.pc)
@@ -51,14 +60,29 @@ impl Settings {
             let opener = s.desk.clients.iter().find(|c| c.focus == window && s.pcs.iter().any(|p| p.client == c.id)).map(|c| c.id);
             self.pc = opener.or(s.pcs.first().map(|p| p.client));
         }
+        let apps = s.desk.apps.iter().filter(|a| !a.native).map(|a| {
+            Value::map([("id", Value::from(a.id.as_str())), ("name", a.name.as_str().into()), ("size", bytes(a.size).into())])
+        });
+        cx.set("apps", Value::list(apps));
+        cx.set("jobs", Value::list(s.jobs.iter().map(|j| Value::map([("id", Value::from(j.0.as_str())), ("text", j.1.as_str().into())]))));
         let pick = |on: bool, id: Value, name: String| Value::map([("id", id), ("name", name.into()), ("on", on.into())]);
         cx.set("pcs", Value::list(s.pcs.iter().map(|p| pick(Some(p.client) == self.pc, p.client.into(), p.name.clone()))));
         let Some(k) = self.known() else {
             for n in ["monitors", "sizes", "rates", "scales", "outputs"] {
                 cx.set(n, Value::list([]));
             }
+            cx.set("storage", "");
             return cx.set("volume", Value::Null);
         };
+        let st = k.local.storage;
+        let id = |s: Storage| STORAGE.iter().find(|x| x.1 == s).map_or("", |x| x.0);
+        cx.set("storage", st.map_or("", |s| id(s.next)));
+        cx.set("later", st.is_some_and(|s| s.next != s.now));
+        // A PC knows this a few seconds after it has started.
+        cx.set("room", st.filter(|s| s.free > 0).map_or(String::new(), |s| {
+            let place = if s.now == Storage::Memory { "of memory" } else { "on the drive" };
+            format!("Programs take up {} {place} now, and {} is free.", bytes(s.used), bytes(s.free))
+        }));
         let look = k.pc.look.as_ref();
         let m = look.and_then(|l| k.pc.monitors.iter().find(|m| m.id == l.monitor));
         cx.set("monitors", Value::list(k.pc.monitors.iter().map(|x| pick(m == Some(x), x.id.as_str().into(), if x.name == x.id { x.id.clone() } else { format!("{} ({})", x.name, x.id) }))));
@@ -79,12 +103,21 @@ impl Settings {
 }
 
 impl Logic for Settings {
-    fn call(&mut self, cx: &mut Cx, func: &str, args: &[Value], _: u32) {
+    fn call(&mut self, cx: &mut Cx, func: &str, args: &[Value], viewer: u32) {
         let n = args.first().map_or(0.0, Value::num);
         let text = args.first().map(Value::text).unwrap_or_default();
         if func == "pc" {
             self.pc = Some(n as ClientId);
             return self.show(cx);
+        }
+        let id = text.trim().to_string();
+        let named = id.contains('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        match func {
+            // Folders on the server can only be imported there.
+            "install" if named => return cx.ask(Ask::Apps(viewer, Cmd::Import { what: id })),
+            "install" => return cx.set("hint", "That is no name of an app on Flathub. They look like org.mozilla.firefox."),
+            "remove" => return cx.ask(Ask::Apps(viewer, Cmd::Remove { app: id })),
+            _ => {}
         }
         let Some(k) = self.known() else { return };
         let (look, d) = (k.pc.look.clone(), k.display.clone());
@@ -107,6 +140,10 @@ impl Logic for Settings {
             ("scale", Some(_)) => PcAsk::Display(Display { scale: (n >= 50.0).then_some(n as f32 / 100.0), ..d }, false),
             ("setVolume", _) => PcAsk::Sound(SoundChange::Volume(n.clamp(0.0, 100.0) as u32)),
             ("mute", _) => PcAsk::Sound(SoundChange::Mute(args[0].truthy())),
+            ("store", _) => match STORAGE.iter().find(|s| s.0 == text) {
+                Some(s) => PcAsk::Storage(s.1),
+                None => return,
+            },
             ("output", _) => PcAsk::Sound(SoundChange::Output(text)),
             _ => return,
         };

@@ -11,6 +11,7 @@ main() {
   what=${1:-}
   package=${HOTDESK_PACKAGE:-https://github.com/GAMER-H2/hotdesk/releases/latest/download/hotdesk-client-x86_64.pkg.tar.zst}
   keys=${XDG_CONFIG_HOME:-$HOME/.config}/hotdesk
+  programs=${XDG_CACHE_HOME:-$HOME/.cache}/hotdesk-programs
   fail() { echo "$1" >&2; exit 1; }
 
   [ "$(id -u)" != 0 ] || fail "Run this as yourself, not as root. It asks for your password when it needs it."
@@ -24,7 +25,7 @@ main() {
   case $what in
     remove)
       sudo pacman -Rs $yes hotdesk-client < $ask
-      rm -rf "$keys"
+      rm -rf "$keys" "$programs"
       echo "Hotdesk is gone from this PC. Your desktop is still on the server, where you can remove this PC from the list."
       return ;;
     "" | -* | */* | *[[:space:]]*) fail "Say where your server is, for example: sh -s 192.168.1.10" ;;

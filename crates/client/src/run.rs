@@ -28,6 +28,8 @@ pub struct Ctx {
     pub cache: Arc<Cache>,
     /// Kept across restarts.
     pub data: PathBuf,
+    /// The same for programs, which may be on a drive.
+    pub programs: PathBuf,
     /// Gone at the next start.
     pub run: PathBuf,
     /// Chunks of state folders.
@@ -37,7 +39,6 @@ pub struct Ctx {
     pub pulse: Option<PathBuf>,
     /// Releases larger than this are not completed in the background.
     pub fill: u64,
-    pub limit: u64,
     pub sync: Duration,
     pub mounts: Mutex<HashMap<Hash, Weak<Mount>>>,
     pub tell: UnboundedSender<Tell>,
@@ -108,15 +109,16 @@ pub fn picture(ctx: &Arc<Ctx>, h: Hash) -> Option<PathBuf> {
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        if blob(&ctx, h).await.is_ok() {
+        if blob(&ctx, &ctx.data, h).await.is_ok() {
             let _ = ctx.tell.send(Tell::Picture);
         }
     });
     None
 }
 
-async fn blob(ctx: &Ctx, h: Hash) -> Result<Vec<u8>> {
-    let dir = ctx.data.join("blobs");
+/// Something small from the server, kept in a folder. Lists of what is in the user's data stay out of `programs`.
+async fn blob(ctx: &Ctx, place: &Path, h: Hash) -> Result<Vec<u8>> {
+    let dir = place.join("blobs");
     let at = dir.join(h.hex());
     if let Ok(b) = fs::read(&at)
         && Hash::of(&b) == h
@@ -151,7 +153,7 @@ pub fn start(ctx: Arc<Ctx>, server: DeviceId, s: StartApp) -> Run {
 }
 
 async fn mounted(ctx: &Arc<Ctx>, h: Hash) -> Result<(PathBuf, Arc<Mount>, Arc<Manifest>)> {
-    let m = Arc::new(Manifest::decode(&blob(ctx, h).await?)?);
+    let m = Arc::new(Manifest::decode(&blob(ctx, &ctx.programs, h).await?)?);
     let at = ctx.run.join("mnt").join(&h.hex()[..16]);
     let mut all = ctx.mounts.lock().unwrap();
     if let Some(x) = all.get(&h).and_then(Weak::upgrade) {
@@ -164,7 +166,7 @@ async fn mounted(ctx: &Arc<Ctx>, h: Hash) -> Result<(PathBuf, Arc<Mount>, Arc<Ma
 
 async fn whole(ctx: &Arc<Ctx>, server: DeviceId, s: &StartApp, procs: &Arc<Procs>, lease: &Mutex<Option<LeaseId>>, mut orders: UnboundedReceiver<Order>) -> Result<()> {
     let begun = Instant::now();
-    let signed: lift::Signed = postcard::from_bytes(&blob(ctx, s.release).await.context("getting the release")?)?;
+    let signed: lift::Signed = postcard::from_bytes(&blob(ctx, &ctx.programs, s.release).await.context("getting the release")?)?;
     let release = Release::decode(signed.open(server)?)?;
     let (app, app_mount, app_files) = mounted(ctx, release.manifest).await?;
     let runtime = match release.runtime {
@@ -402,7 +404,7 @@ async fn xwayland(ctx: &Ctx, wayland: &Path) -> Result<(tokio::process::Child, u
 
 /// Gets what the last launches needed, in their order, and then the rest if it isn't too much.
 async fn fill(ctx: Arc<Ctx>, trees: Vec<Arc<Manifest>>, trace: Vec<Hash>, all: bool, ids: Vec<Hash>) {
-    let marks = ctx.data.join("complete");
+    let marks = ctx.programs.join("complete");
     let mark = ids.iter().map(|i| i.hex()[..16].to_string()).collect::<Vec<_>>().join("-");
     if marks.join(&mark).exists() {
         return;
@@ -439,12 +441,7 @@ async fn fill(ctx: Arc<Ctx>, trees: Vec<Arc<Manifest>>, trace: Vec<Hash>, all: b
     let c = ctx.clone();
     let keep = tokio::task::spawn_blocking(move || {
         let keep: HashSet<Hash> = trees.iter().flat_map(|m| &m.entries).filter_map(|e| if let hotdesk_store::Kind::File { pieces, .. } = &e.kind { Some(c.cache.touch(pieces)) } else { None }).collect();
-        let before = c.cache.evict(u64::MAX, &keep)?;
-        if before > c.limit {
-            let _ = fs::remove_dir_all(c.data.join("complete"));
-            c.cache.evict(c.limit, &keep)?;
-        }
-        anyhow::Ok(())
+        c.cache.trim(&c.programs.join("complete"), &keep)
     });
     if let Ok(Err(e)) = keep.await {
         tracing::warn!("cache: {e:#}");
@@ -499,7 +496,7 @@ impl State {
         let Response::Lease { lease, version, manifest } = call(&ctx.link, Class::Data, &Request::Lease { app: app.into(), run }).await? else { bail!("unexpected answer") };
         let mut local = Local { app: app.into(), ..load(ctx, app) };
         let m = match manifest {
-            Some(h) => Manifest::decode(&blob(ctx, h).await?)?,
+            Some(h) => Manifest::decode(&blob(ctx, &ctx.data, h).await?)?,
             None => Manifest::default(),
         };
         // Looks at every file, but reads only those that aren't as they were left.

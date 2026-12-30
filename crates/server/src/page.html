@@ -73,8 +73,9 @@ async function load() {
   $("name").textContent = s.server || "Hotdesk";
   $("sum").textContent = `Hotdesk ${s.version}. ${size(s.stored)} stored.`;
   $("devices").replaceChildren(...s.devices.map(d => row(d.name,
-    `${d.code}. ${d.online ? "Online" : d.approved ? "Last seen " + when(d.seen) : "Wants to join. Check that it shows this code"}.`,
+    `${d.code}. ${d.admin ? "Admin. " : ""}${d.online ? "Online" : d.approved ? "Last seen " + when(d.seen) : "Wants to join. Check that it shows this code"}.`,
     ...d.approved ? [] : [button("Let it in", { do: "approve", code: d.code }, null, true)],
+    ...d.approved ? [d.admin ? button("Take admin away", { do: "admin", id: d.id, on: false }) : button("Make admin", { do: "admin", id: d.id, on: true }, `Make ${d.name} an admin? Whoever uses it can then use sudo in the terminal, and install and remove apps.`)] : [],
     button(d.approved ? "Remove" : "Refuse", { do: "revoke", id: d.id }, d.approved && `Lock ${d.name} out? Changes it hasn't sent yet are lost.`))));
   $("apps").replaceChildren(...Object.entries(s.jobs).map(([k, v]) => row(k, v + "…")), ...s.apps.map(a => row(a.name, `${a.id} ${a.version}, ${size(a.size)}`,
     button("Update", { do: "import", what: a.id }), ...a.older ? [button("Roll back", { do: "rollback", app: a.id })] : [],

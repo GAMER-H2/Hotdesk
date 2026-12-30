@@ -434,7 +434,7 @@ dependencies = [
 [[package]]
 name = "dmfl-compiler"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/dmfl#8caf75e8433fa17e38cfc624f4dd5f52411dd376"
+source = "git+https://github.com/GAMER-H2/dmfl#d1a2f1c311ef36f6c6eb268b0334c5507760f7c9"
 dependencies = [
  "dmfl-scene",
  "wasm-encoder",
@@ -443,7 +443,7 @@ dependencies = [
 [[package]]
 name = "dmfl-runtime"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/dmfl#8caf75e8433fa17e38cfc624f4dd5f52411dd376"
+source = "git+https://github.com/GAMER-H2/dmfl#d1a2f1c311ef36f6c6eb268b0334c5507760f7c9"
 dependencies = [
  "anyhow",
  "dmfl-scene",
@@ -458,7 +458,7 @@ dependencies = [
 [[package]]
 name = "dmfl-scene"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/dmfl#8caf75e8433fa17e38cfc624f4dd5f52411dd376"
+source = "git+https://github.com/GAMER-H2/dmfl#d1a2f1c311ef36f6c6eb268b0334c5507760f7c9"
 dependencies = [
  "anyhow",
  "postcard",
@@ -470,7 +470,7 @@ dependencies = [
 [[package]]
 name = "dmfl-sdk"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/dmfl#8caf75e8433fa17e38cfc624f4dd5f52411dd376"
+source = "git+https://github.com/GAMER-H2/dmfl#d1a2f1c311ef36f6c6eb268b0334c5507760f7c9"
 dependencies = [
  "anyhow",
  "dmfl-compiler",
@@ -481,7 +481,7 @@ dependencies = [
 [[package]]
 name = "dmfl-ui-host"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/dmfl#8caf75e8433fa17e38cfc624f4dd5f52411dd376"
+source = "git+https://github.com/GAMER-H2/dmfl#d1a2f1c311ef36f6c6eb268b0334c5507760f7c9"
 dependencies = [
  "anyhow",
  "dmfl-runtime",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dmfl-scene",
@@ -813,11 +813,12 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-recovery"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dmfl-sdk",
  "dmfl-ui-host",
+ "hotdesk-terminal",
  "porthole-ipc",
  "rustix",
  "serde_json",
@@ -827,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-rig"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "porthole-ipc",
@@ -839,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -848,9 +849,9 @@ dependencies = [
  "dmfl-sdk",
  "flate2",
  "hotdesk-store",
+ "hotdesk-terminal",
  "lift",
  "notify",
- "portable-pty",
  "postcard",
  "serde",
  "serde_json",
@@ -858,12 +859,21 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "vt100",
+]
+
+[[package]]
+name = "hotdesk-shell"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "portable-pty",
+ "serde_json",
 ]
 
 [[package]]
 name = "hotdesk-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "fastcdc",
@@ -874,6 +884,19 @@ dependencies = [
  "serde",
  "tempfile",
  "zstd",
+]
+
+[[package]]
+name = "hotdesk-terminal"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "dmfl-sdk",
+ "portable-pty",
+ "rustix",
+ "serde_json",
+ "tracing",
+ "vt100",
 ]
 
 [[package]]
@@ -1251,7 +1274,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lift"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/lift#84f8b8c3b939e0696e6cdc61f60d59bbc6a2d7ca"
+source = "git+https://github.com/GAMER-H2/lift#210e684085dc7c920faad42cd0ca04085c15bf8e"
 dependencies = [
  "anyhow",
  "blake3",

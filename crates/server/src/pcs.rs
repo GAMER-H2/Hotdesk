@@ -15,6 +15,7 @@ pub struct Known {
     pub client: ClientId,
     pub name: String,
     pub pc: Pc,
+    pub local: Local,
     /// How its monitors are to be used.
     pub display: Display,
     /// What comes back if nobody keeps the new one, and its number.
@@ -27,6 +28,7 @@ pub enum PcAsk {
     Display(Display, bool),
     Keep(bool),
     Sound(SoundChange),
+    Storage(Storage),
     Leave,
 }
 
@@ -47,7 +49,7 @@ impl Server {
                 }
                 None => {
                     let display = self.device_display(client);
-                    all.insert(client, Known { client, name: name.into(), pc, display: display.clone(), trial: None });
+                    all.insert(client, Known { client, name: name.into(), pc, local: Local::default(), display: display.clone(), trial: None });
                     Some(display)
                 }
             }
@@ -58,11 +60,28 @@ impl Server {
         self.refresh_shells();
     }
 
+    /// The rest of it, which always comes after the first part.
+    pub fn told_more(&self, client: ClientId, local: Local) {
+        if let Some(k) = self.pcs.lock().unwrap().get_mut(&client) {
+            if k.local == local {
+                return;
+            }
+            k.local = local;
+        }
+        self.refresh_shells();
+    }
+
     pub fn ask_pc(&self, c: ClientId, a: PcAsk) {
         match a {
             PcAsk::Display(d, risky) => self.display(c, d, risky),
             PcAsk::Keep(yes) => self.keep(c, yes, None),
             PcAsk::Sound(s) => self.send(c, ToClient::Sound(s)),
+            // The PC keeps this choice, because it needs it before it can ask anyone.
+            PcAsk::Storage(s) => {
+                if self.pcs.lock().unwrap().get(&c).is_some_and(|k| k.local.storage.is_some()) {
+                    self.send(c, ToClient::Storage(s));
+                }
+            }
             PcAsk::Leave => {
                 if self.desk.lock().unwrap().runs.values().any(|r| r.client == c) {
                     let name = self.pcs.lock().unwrap().get(&c).map(|k| k.name.clone()).unwrap_or_default();

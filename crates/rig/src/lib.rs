@@ -102,6 +102,12 @@ impl Server {
         String::from_utf8_lossy(&o.stdout).into()
     }
 
+    /// The code of a PC, by its name.
+    pub fn code(&self, pc: &str) -> String {
+        let all = self.run(&["status"]);
+        all.lines().find(|l| l.contains(pc)).and_then(|l| l.split_whitespace().nth(1)).expect("a PC with that name").into()
+    }
+
     pub fn home(&self) -> PathBuf {
         self.dir.join("server/home")
     }
@@ -214,6 +220,12 @@ impl Pc {
         self.client.as_mut().unwrap().0.try_wait().unwrap().is_some_and(|s| s.success())
     }
 
+    /// Logs out, and waits until that is done.
+    pub fn leave(&mut self) {
+        self.ask(json!({ "do": "leave", "now": true }));
+        within("the end of the session", 10, || self.ended().then_some(()));
+    }
+
     /// As if the PC lost power. Its files stay.
     pub fn crash(&mut self) {
         let mut c = self.client.take().unwrap();
@@ -314,13 +326,33 @@ impl Pc {
     }
 
     pub fn status(&self) -> Value {
+        self.ask(json!({ "do": "status" }))
+    }
+
+    pub fn ask(&self, what: Value) -> Value {
         use std::io::{BufRead, BufReader, Write};
         let mut s = std::os::unix::net::UnixStream::connect(self.dir.join("run/control.sock")).unwrap();
-        writeln!(s, "{}", json!({ "do": "status" })).unwrap();
+        writeln!(s, "{what}").unwrap();
         let mut l = String::new();
         BufReader::new(s).read_line(&mut l).unwrap();
         serde_json::from_str(&l).unwrap()
     }
+}
+
+/// A terminal as an app, with this machine's own files as its runtime.
+pub fn package(dir: &Path) -> String {
+    let p = dir.join("package");
+    std::fs::create_dir_all(p.join("files/bin")).unwrap();
+    std::fs::write(p.join("files/bin/begin"), "#!/bin/sh\nread x < /app/share/note\necho \"$x\" >> $HOME/starts\nexec foot -o colors-dark.background=402010 -T \"Shell\" sh\n").unwrap();
+    std::fs::set_permissions(p.join("files/bin/begin"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(p.join("files/share")).unwrap();
+    std::fs::write(p.join("files/share/note"), "started\n").unwrap();
+    // Some weight, so that it doesn't fit into one chunk.
+    let mut x = 1u64;
+    let noise: Vec<u8> = (0..3_000_000).map(|_| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 40) as u8 }).collect();
+    std::fs::write(p.join("files/share/noise"), noise).unwrap();
+    std::fs::write(p.join("hotdesk.json"), r#"{"id":"test.Shell","name":"Shell","version":"1","command":["begin"],"app":"files","permissions":["documents"]}"#).unwrap();
+    p.to_str().unwrap().into()
 }
 
 /// Whether two pictures differ inside of a rectangle.

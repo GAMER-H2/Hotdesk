@@ -16,6 +16,8 @@ pub struct ShellState {
     pub runs: Vec<(String, ClientId)>,
     /// What each PC that is here has.
     pub pcs: Vec<Known>,
+    /// Apps that are being installed, and how far that is.
+    pub jobs: Vec<(String, String)>,
     pub server: String,
     pub time: chrono::DateTime<chrono::Local>,
 }

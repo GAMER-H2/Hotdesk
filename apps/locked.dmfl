@@ -1,0 +1,11 @@
+<script>
+  import Empty from "std/empty"
+</script>
+
+<window title="Terminal" width=700 height=454>
+  <Empty text="An admin's terminal. This PC isn't an admin."/>
+</window>
+
+<style>
+  window { background: #17151a; }
+</style>

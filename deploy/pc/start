@@ -3,6 +3,7 @@
 set -e
 case "$PASSWORD" in ""|*[!A-Za-z0-9-]*) echo "PASSWORD needs letters and digits" >&2; exit 1;; esac
 sed -i "s/@PASSWORD@/$PASSWORD/" /etc/nginx/nginx.conf
+printf "hotdesk:{PLAIN}%s\n" "$PASSWORD" > /tmp/people
 nginx -e /dev/stderr
 [ -f /data/disk.qcow2 ] || qemu-img create -q -f qcow2 /data/disk.qcow2 "${DISK:-20G}"
 
@@ -33,7 +34,7 @@ qemu-system-x86_64 -name "$name" -machine q35 $cpu -smp "${CPUS:-4}" -m "${MEMOR
   -netdev user,id=net -device virtio-net-pci,netdev=net \
   -device virtio-tablet-pci -device virtio-keyboard-pci -device virtio-rng-pci \
   -device virtio-serial-pci -chardev socket,id=shell,path=/run/shell.sock,server=on,wait=off -device virtconsole,chardev=shell \
-  $gpu -vga none -vnc 127.0.0.1:0,websocket=127.0.0.1:5700 -serial stdio -monitor unix:/run/monitor.sock,server=on,wait=off </dev/null &
+  $gpu -vga none -vnc 127.0.0.1:0,websocket=127.0.0.1:5700,power-control=on -serial stdio -monitor unix:/run/monitor.sock,server=on,wait=off </dev/null &
 pc=$!
 while kill -0 $pc 2>/dev/null; do wait $pc && end=0 || end=$?; done
 exit $end

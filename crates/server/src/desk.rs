@@ -1,7 +1,7 @@
 //! The one desktop that all clients share, as a plain state machine: an action goes in, changes and effects come out.
 //! The server runs actions one after another, so everyone agrees on their order and the latest one wins.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lift::*;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Something the rest of the server has to do.
 #[derive(Clone, Debug)]
 pub enum Effect {
-    StartNative { instance: InstanceId, app: String, file: Option<String> },
+    /// `by` is who opened it.
+    StartNative { instance: InstanceId, app: String, file: Option<String>, by: ClientId },
     StopNative { instance: InstanceId },
     Send { to: ClientId, message: ToClient },
     /// Start this app on a client, once its release is looked up.
@@ -56,6 +57,9 @@ pub struct Desk {
     pub runs: BTreeMap<RunId, Run>,
     /// What each native app shows, so it opens again after a restart.
     pub files: BTreeMap<InstanceId, Option<String>>,
+    /// Native apps that only admins may see and use.
+    #[serde(default)]
+    pub admin: BTreeSet<InstanceId>,
     pub prompts: Vec<Prompt>,
     /// Window sizes of native apps.
     #[serde(skip)]
@@ -65,6 +69,8 @@ pub struct Desk {
 type Out = (Vec<Change>, Vec<Effect>);
 
 const BAR: f32 = 34.0;
+/// The run of a shell on a PC. It has the icon and the name of the terminal.
+const OWN_SHELL: &str = "terminal#pc";
 
 /// The app of a run, without its profile.
 pub fn base(app: &str) -> &str {
@@ -338,6 +344,7 @@ impl Desk {
         if let Some(i) = self.state.windows.iter().position(|w| w.id == id) {
             if let Content::Native(i) = self.state.windows.remove(i).content {
                 self.files.remove(&i);
+                self.admin.remove(&i);
             }
             self.prompts.retain(|p| !matches!(p.kind, Ask::GiveAway { window, .. } if window == id));
             out.0.push(Change::WindowGone(id));
@@ -411,7 +418,7 @@ impl Desk {
             self.state.windows.push(w.clone());
             self.files.insert(instance, file.clone());
             out.0.push(Change::Window(w));
-            out.1.push(Effect::StartNative { instance, app: a.id, file });
+            out.1.push(Effect::StartNative { instance, app: a.id, file, by });
             return self.focus(by, id, out);
         }
         // An app has one state folder, so it runs in one place.
@@ -439,6 +446,16 @@ impl Desk {
         out.1.push(Effect::StartHosted { to, run, app, space, file });
     }
 
+    /// A shell on that PC. The server only knows that there is a window.
+    pub fn shell_of(&mut self, c: ClientId) -> Out {
+        let mut out: Out = Default::default();
+        let Some(space) = self.client(c).filter(|c| c.online).map(|c| c.space) else { return out };
+        let run = self.id();
+        self.runs.insert(run, Run { client: c, app: OWN_SHELL.into(), space, file: None, rect: None, moving: None });
+        out.1.push(Effect::Send { to: c, message: ToClient::OpenShell { run } });
+        out
+    }
+
     /// Answers to [`Ask::Elsewhere`].
     pub fn answer_elsewhere(&mut self, by: ClientId, prompt: u64, move_it: bool) -> Out {
         let mut out: Out = Default::default();
@@ -459,6 +476,11 @@ impl Desk {
         let Content::Hosted { client: host, .. } = w.content else { return };
         if host == by {
             return;
+        }
+        if let Content::Hosted { run, .. } = w.content
+            && self.runs.get(&run).is_some_and(|r| r.app == OWN_SHELL)
+        {
+            return self.tell(by, "Not moved", &format!("It is a shell of {}, and stays there.", self.name(host)), out);
         }
         if !self.online(host) {
             // Its lease runs on until it expires, because that client may hold changes nobody else has seen.

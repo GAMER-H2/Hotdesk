@@ -9,8 +9,9 @@ repository.workspace = true
 anyhow.workspace = true
 dmfl-sdk.workspace = true
 dmfl-ui-host.workspace = true
+hotdesk-terminal.workspace = true
 porthole-ipc.workspace = true
-rustix = { version = "1", features = ["pipe"] }
+rustix = { version = "1", features = ["pipe", "process"] }
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

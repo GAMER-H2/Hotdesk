@@ -1,13 +1,13 @@
 # Packs programs that are compiled already. See the target "package" in ../Dockerfile.
 pkgname=hotdesk-client
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Log in to the desktop on your Hotdesk server"
 arch=(x86_64)
 url="https://github.com/GAMER-H2/hotdesk"
 license=(GPL-3.0-only)
 depends=(adwaita-cursors bubblewrap fontconfig fuse3 inter-font iputils libdrm libinput libpulse libxkbcommon mesa noto-fonts pixman procps-ng
-  seatd systemd-libs ttf-jetbrains-mono wayland xorg-xwayland xwayland-satellite)
+  seatd systemd-libs util-linux ttf-jetbrains-mono wayland xorg-xwayland xwayland-satellite)
 optdepends=("networkmanager: network settings while the server is away" "pipewire-pulse: sound")
 options=(!strip !debug)
 

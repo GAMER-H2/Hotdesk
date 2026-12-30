@@ -1,0 +1,13 @@
+[package]
+name = "hotdesk-shell"
+description = "Runs the shells of the server's terminals, in a container of their own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc = "0.2"
+anyhow.workspace = true
+portable-pty = "0.9"
+serde_json.workspace = true

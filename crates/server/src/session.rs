@@ -26,6 +26,7 @@ use crate::{
     native::{After, Ask, Natives, Resized, Running, ShellState, poster},
     pcs::Known,
     state::{Leftover, States, load, store},
+    web::Cmd,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -34,6 +35,9 @@ pub struct Device {
     pub name: String,
     pub approved: bool,
     pub seen: i64,
+    /// May use `sudo` in the terminal, and change the apps on the server.
+    #[serde(default)]
+    pub admin: bool,
     /// How its monitors are to be used.
     #[serde(default)]
     pub display: Display,
@@ -209,7 +213,12 @@ impl Server {
 
     fn effect(&self, e: Effect) {
         match e {
-            Effect::StartNative { instance, app, file } => self.start_native(instance, &app, file),
+            Effect::StartNative { instance, app, file, by } => {
+                if app == "terminal" && self.is_admin(by) {
+                    self.desk.lock().unwrap().admin.insert(instance);
+                }
+                self.start_native(instance, &app, file)
+            }
             Effect::StopNative { instance } => self.natives.stop(instance),
             Effect::Send { to, message } => self.send(to, message),
             Effect::StartHosted { to, run, app, space, file } => match self.catalog.current(crate::desk::base(&app)) {
@@ -222,7 +231,8 @@ impl Server {
     // ---- Native apps --------------------------------------------------------------------------------------------------
 
     fn start_native(&self, i: InstanceId, app: &str, file: Option<String>) {
-        match self.natives.start(i, app, file, poster(self.weak.clone(), i)) {
+        let admin = self.desk.lock().unwrap().admin.contains(&i);
+        match self.natives.start(i, app, file, admin, poster(self.weak.clone(), i)) {
             Ok(a) => self.after(i, a),
             Err(e) => self.notice("An app could not start", &format!("{app}: {e:#}")),
         }
@@ -261,6 +271,14 @@ impl Server {
             match ask {
                 Ask::Act(by, a) => self.act(by, 0, a),
                 Ask::Pc(c, a) => self.ask_pc(c, a),
+                Ask::ShellOf(c) => {
+                    if self.pcs.lock().unwrap().get(&c).is_some_and(|k| k.local.shell) {
+                        self.change(0, 0, |d| d.shell_of(c));
+                    } else {
+                        self.mention("No shell", "This PC can't open a shell of its own. Update Hotdesk on it first.");
+                    }
+                }
+                Ask::Apps(by, cmd) => self.apps_by(by, cmd),
                 Ask::Elsewhere { by, prompt, move_it } => self.change(by, 0, |d| d.answer_elsewhere(by, prompt, move_it)),
                 Ask::Remember(file) => {
                     let mut d = self.desk.lock().unwrap();
@@ -289,10 +307,11 @@ impl Server {
 
     pub fn refresh_shells(&self) {
         let pcs = self.pcs.lock().unwrap().values().cloned().collect();
+        let jobs = self.jobs.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let s = {
             let d = self.desk.lock().unwrap();
             let runs = d.runs.values().map(|r| (r.app.clone(), r.client)).collect();
-            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, pcs, server: self.name.clone(), time: chrono::Local::now() })
+            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, pcs, jobs, server: self.name.clone(), time: chrono::Local::now() })
         };
         for c in s.desk.clients.iter().filter(|c| c.online) {
             for w in Shell::ALL {
@@ -329,6 +348,44 @@ impl Server {
         let name = d.name.clone();
         self.save_devices(&all);
         Ok(name)
+    }
+
+    pub fn is_admin(&self, c: ClientId) -> bool {
+        self.devices.lock().unwrap().values().any(|d| d.client == c && d.approved && d.admin)
+    }
+
+    /// Makes a PC an admin, or an ordinary one again. It counts at once, also for windows that are open.
+    pub fn set_admin(&self, id: &str, on: bool) -> Result<String> {
+        let (c, name) = {
+            let mut all = self.devices.lock().unwrap();
+            let d = all.get_mut(id).filter(|d| d.approved).context("no such PC")?;
+            d.admin = on;
+            let r = (d.client, d.name.clone());
+            self.save_devices(&all);
+            r
+        };
+        // What it may see was decided when each window was opened. It is back within a second, and then all of that is
+        // decided anew.
+        if let Some((conn, _)) = self.links.lock().unwrap().get(&c) {
+            conn.close(3u32.into(), b"changed");
+        }
+        Ok(name)
+    }
+
+    /// Installs, updates or removes an app for someone at a PC.
+    fn apps_by(&self, by: ClientId, cmd: Cmd) {
+        if !self.is_admin(by) {
+            return self.mention("Not allowed", "Only admins can change apps. Make this PC one on the server's page.");
+        }
+        let s = self.weak.clone();
+        // Installing takes minutes.
+        std::thread::spawn(move || {
+            let Some(s) = s.upgrade() else { return };
+            if let Err(e) = crate::web::run(&s, cmd) {
+                s.notice("That didn't work", &format!("{e:#}"));
+            }
+            s.refresh_shells();
+        });
     }
 
     /// Locks a PC out, at once.
@@ -452,6 +509,7 @@ impl Server {
                 Ok(Ok(ToServer::Ping { seq })) => drop(out.send(ToClient::Pong { seq })),
                 Ok(Ok(ToServer::Do { op, action })) => self.act(me, op, action),
                 Ok(Ok(ToServer::Pc(p))) => self.told(me, &h.name, *p),
+                Ok(Ok(ToServer::Local(l))) => self.told_more(me, l),
                 Ok(Ok(ToServer::Hello(_))) => break "greeted twice".into(),
                 Ok(Err(e)) => break format!("{e:#}"),
                 Err(_) => break "went silent".into(),
@@ -488,7 +546,11 @@ impl Server {
                 if Shell::of(instance).is_some_and(|(_, c)| c != me) {
                     bail!("the shell of another PC");
                 }
-                let app = self.starting(instance).await.context("no such app")?;
+                let mut app = self.starting(instance).await.context("no such app")?;
+                let locked = self.desk.lock().unwrap().admin.contains(&instance) && !self.is_admin(me);
+                if locked {
+                    app = self.natives.locked.clone();
+                }
                 let (out, mut from) = unbounded_channel::<Vec<u8>>();
                 app.join(me, have_revision, out.clone());
                 let writer = async {
@@ -507,6 +569,7 @@ impl Server {
                                 }
                             }
                             m => match app.up(me, m) {
+                                Ok(_) if locked => {}
                                 Ok(a) => self.after(instance, a),
                                 Err(e) => tracing::warn!("{name}: {e:#}"),
                             },

@@ -22,6 +22,7 @@ Usage: hotdesk-server [COMMAND]
   status                  PCs, apps and running imports
   approve CODE            let a PC in, by the code it shows
   revoke CODE             lock a PC out
+  admin CODE [off]        let a PC use sudo in the terminal and change apps
   import ID | FOLDER      install or update an app from Flathub, or from a folder with a hotdesk.json
   rollback ID             go back to the release before
   remove ID               remove an app; its data is kept
@@ -33,7 +34,8 @@ Environment:
   HOTDESK_TOKEN           PCs that know this secret join without approval
   HOTDESK_LISTEN          address for PCs (0.0.0.0:7443, UDP)
   HOTDESK_WEB             address of the page (127.0.0.1:8080)
-  HOTDESK_PASSWORD        for the page, needed if other computers can reach it";
+  HOTDESK_PASSWORD        for the page, needed if other computers can reach it
+  HOTDESK_SHELL           socket of hotdesk-shell. Without it, terminals run as the user of the server";
 
 fn env(k: &str, or: &str) -> String {
     std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or(or.into())
@@ -47,12 +49,9 @@ fn main() -> Result<()> {
         [] | ["run"] => return serve(web),
         ["status"] => return status(web.port()),
         ["approve", c] => Cmd::Approve { code: c.into() },
-        ["revoke", c] => {
-            let v = web::ask(web.port(), None)?;
-            let all = v["devices"].as_array().context("no devices")?;
-            let d = all.iter().find(|d| d["code"] == c || d["id"] == c).with_context(|| format!("no PC has the code {c}"))?;
-            Cmd::Revoke { id: d["id"].as_str().unwrap_or_default().into() }
-        }
+        ["revoke", c] => Cmd::Revoke { id: find(web.port(), c)? },
+        ["admin", c] => Cmd::Admin { id: find(web.port(), c)?, on: true },
+        ["admin", c, "off"] => Cmd::Admin { id: find(web.port(), c)?, on: false },
         ["import", w] => Cmd::Import { what: w.into() },
         ["rollback", a] => Cmd::Rollback { app: a.into() },
         ["remove", a] => Cmd::Remove { app: a.into() },
@@ -71,12 +70,21 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// ID of the PC with this code.
+fn find(port: u16, code: &str) -> Result<String> {
+    let v = web::ask(port, None)?;
+    let all = v["devices"].as_array().context("no devices")?;
+    let d = all.iter().find(|d| d["code"] == code || d["id"] == code).with_context(|| format!("no PC has the code {code}"))?;
+    Ok(d["id"].as_str().unwrap_or_default().into())
+}
+
 fn status(port: u16) -> Result<()> {
     let v = web::ask(port, None)?;
     let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
     for d in v["devices"].as_array().into_iter().flatten() {
         let state = if d["online"] == true { "online" } else if d["approved"] == true { "offline" } else { "waits for approval" };
-        println!("PC   {:<10} {:<24} {state}", text(&d["code"]), text(&d["name"]));
+        let admin = if d["admin"] == true { ", admin" } else { "" };
+        println!("PC   {:<10} {:<24} {state}{admin}", text(&d["code"]), text(&d["name"]));
     }
     for a in v["apps"].as_array().into_iter().flatten() {
         println!("App  {:<34} {} ({} MB)", text(&a["id"]), text(&a["version"]), a["size"].as_u64().unwrap_or(0) / 1_000_000);

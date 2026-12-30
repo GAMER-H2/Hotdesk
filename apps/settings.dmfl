@@ -10,7 +10,15 @@
   server let outputs = []
   server let volume = null
   server let muted = false
+  server let storage = ""
+  server let later = false
+  server let room = ""
+  server let apps = []
+  server let jobs = []
+  server let hint = "Apps come from flathub.org. Only admins can change them."
   client let tab = "display"
+  client let wanted = ""
+  client let sure = ""
 
   server fn pc(id)
   server fn monitor(id)
@@ -20,12 +28,22 @@
   server fn setVolume(percent)
   server fn mute(on)
   server fn output(id)
+  server fn store(where)
+  server fn install(id)
+  server fn remove(id)
+
+  client fn add() {
+    if (wanted != "") install(wanted)
+    wanted = ""
+  }
 </script>
 
-<window title="Settings" width=680 height=500>
+<window title="Settings" width=700 height=500>
   <nav>
     <div class="tab"><Row active={tab == "display"} label="Display" onclick={() => tab = "display"}><img src="icon:screen" label="" class="i"/>Display</Row></div>
     <div class="tab"><Row active={tab == "sound"} label="Sound" onclick={() => tab = "sound"}><img src="icon:sound" label="" class="i"/>Sound</Row></div>
+    <div class="tab"><Row active={tab == "storage"} label="Storage" onclick={() => tab = "storage"}><img src="icon:archive" label="" class="i"/>Storage</Row></div>
+    <div class="tab"><Row active={tab == "apps"} label="Apps" onclick={() => tab = "apps"}><img src="icon:grid" label="" class="i"/>Apps</Row></div>
     <div class="space"></div>
     {#if pcs.length > 1}<span class="dim">Settings of</span>{/if}
     {#if pcs.length > 1}
@@ -94,6 +112,45 @@
         {/if}
       </div>
     {/if}
+    {#if tab == "storage"}
+      <div class="page">
+        {#if storage == ""}<Empty text="There is no choice on this PC."/>{/if}
+        {#if storage != ""}
+          <section>
+            <h2>Where this PC keeps programs</h2>
+            {#each [
+              { id: "memory", name: "In memory only", text: "Nothing is written to the drive. Uses the most memory, and apps load anew after each login." },
+              { id: "session", name: "On the drive until you log out", text: "Uses less memory. Apps still load anew after each login." },
+              { id: "keep", name: "Keep on the drive", text: "Uses less memory, and apps you have used open faster after the next login." }
+            ] as s (s.id)}
+              <div class="choice" class:on={storage == s.id} role="radio" label={s.name} onclick={() => store(s.id)}><b>{s.name}</b><span class="dim">{s.text}</span></div>
+            {/each}
+            {#if later}<span class="note">This counts from your next login on this PC.</span>{/if}
+            <span class="dim">{room}</span>
+            <span class="dim">Your files and the data of your apps are never kept on the drive. Programs there aren't encrypted.</span>
+          </section>
+        {/if}
+      </div>
+    {/if}
+    {#if tab == "apps"}
+      <div class="page">
+        <div class="picks">
+          <input class="grow" bind:value={wanted} label="App to install" placeholder="org.mozilla.firefox" onsubmit={() => add()}/>
+          <button class="primary" onclick={() => add()}>Install</button>
+        </div>
+        <span class="dim">{hint}</span>
+        {#each jobs as j (j.id)}<div class="app"><div class="what"><b>{j.id}</b><span class="dim">{j.text}</span></div></div>{/each}
+        {#each apps as a (a.id)}
+          <div class="app">
+            <div class="what"><b>{a.name}</b><span class="dim">{a.size}</span></div>
+            {#if sure == a.id}<button onclick={() => { remove(a.id); sure = "" }}>Remove, but keep its data</button>{/if}
+            {#if sure == a.id}<button onclick={() => sure = ""}>Cancel</button>{/if}
+            {#if sure != a.id}<button onclick={() => install(a.id)}>Update</button>{/if}
+            {#if sure != a.id}<button onclick={() => sure = a.id}>Remove</button>{/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
   </main>
 </window>
 
@@ -115,5 +172,12 @@
   .step { flex: 1; height: 16px; border-radius: 3px; background: var(--raised); cursor: pointer; }
   .step.full { background: var(--accent); }
   .much { width: 44px; text-align: right; }
+  .choice { display: flex; flex-direction: column; padding: 9px 12px; border-radius: 7px; background: var(--raised); border: 1px solid transparent; cursor: pointer; }
+  .choice:hover { background: var(--hover); }
+  .choice.on { background: var(--select); border: 1px solid var(--accent); }
+  .note { color: var(--accent); font-size: 13px; padding: 4px 2px; }
+  .grow { flex: 1; }
+  .app { display: flex; gap: 7px; align-items: center; flex: none; }
+  .what { display: flex; flex-direction: column; flex: 1; min-width: 0; }
   .list { display: flex; flex-direction: column; gap: 2px; }
 </style>

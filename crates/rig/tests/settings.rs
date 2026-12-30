@@ -57,3 +57,44 @@ fn a_mode_is_tried_kept_and_remembered() {
     a.live();
     within("the mode that was kept", 5, || (a.info().screen == (1024, 640)).then_some(()));
 }
+
+#[test]
+fn storage_and_apps() {
+    let dir = folder();
+    let s = Server::new(dir.path());
+    s.run(&["import", &package(dir.path())]);
+    let mut a = Pc::with(&s, "Desk PC", (1280, 720), &[("HOTDESK_SESSION", "1"), ("HOTDESK_STORAGE", "memory")]);
+    a.live();
+    a.launch("settings");
+    let (_, r) = a.wait_window("Settings");
+    pause(700);
+    a.click(r.x + 60.0, r.y + 34.0 + 12.0 + 36.0 * 2.0 + 17.0);
+    pause(500);
+    a.shot("settings-storage");
+    a.click(r.x + 400.0, r.y + 290.0);
+    let written = a.dir.join("data/storage");
+    until("the choice", || std::fs::read_to_string(&written).is_ok_and(|t| t == "keep").then_some(()));
+    pause(500);
+    a.shot("settings-storage-later");
+    // Only admins change apps.
+    let there = || s.run(&["status"]).contains("test.Shell");
+    let remove = |a: &mut Pc, name: &str| {
+        a.click(r.x + 60.0, r.y + 34.0 + 12.0 + 36.0 * 3.0 + 17.0);
+        pause(500);
+        a.shot(name);
+        a.click(r.x + r.w - 60.0, r.y + 173.0);
+        pause(300);
+        a.shot(&format!("{name}-sure"));
+        a.click(r.x + r.w - 190.0, r.y + 173.0);
+        pause(1000);
+        a.shot(&format!("{name}-done"));
+    };
+    remove(&mut a, "settings-apps");
+    assert!(there(), "it is no admin");
+    s.run(&["admin", &s.code("Desk PC")]);
+    pause(1500);
+    a.live();
+    pause(500);
+    remove(&mut a, "settings-apps-admin");
+    assert!(!there(), "it is one now");
+}

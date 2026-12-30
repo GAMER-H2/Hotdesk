@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -168,6 +168,28 @@ pub struct Cache {
     /// Chunks that someone waits for, so they are asked for once.
     busy: Mutex<HashMap<Hash, Arc<tokio::sync::Mutex<()>>>>,
     pub stats: Stats,
+    room: Room,
+    /// Bytes in the cache, and bytes free where it is, when someone last looked.
+    pub used: AtomicU64,
+    pub free: AtomicU64,
+}
+
+/// How much the cache may take.
+#[derive(Clone, Copy, Debug)]
+pub enum Room {
+    /// So many bytes.
+    Fixed(u64),
+    /// All but a tenth of the drive, and never the last 5 GB.
+    Drive,
+}
+
+impl Room {
+    fn limit(self, used: u64, free: u64, total: u64) -> u64 {
+        match self {
+            Room::Fixed(n) => n,
+            Room::Drive => (used + free).saturating_sub((total / 10).max(5 << 30)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -179,11 +201,11 @@ pub struct Stats {
 }
 
 impl Cache {
-    pub fn open(dir: &Path, link: Link) -> Result<Arc<Self>> {
+    pub fn open(dir: &Path, link: Link, room: Room) -> Result<Arc<Self>> {
         for i in 0..=255u8 {
             fs::create_dir_all(dir.join(format!("{i:02x}")))?;
         }
-        let c = Arc::new(Self { dir: dir.into(), open: Mutex::default(), index: Mutex::default(), link, busy: Mutex::default(), stats: Stats::default() });
+        let c = Arc::new(Self { dir: dir.into(), open: Mutex::default(), index: Mutex::default(), link, busy: Mutex::default(), stats: Stats::default(), room, used: 0.into(), free: 0.into() });
         let d = c.clone();
         std::thread::spawn(move || d.load());
         Ok(c)
@@ -362,8 +384,23 @@ impl Cache {
         Ok(())
     }
 
+    /// Makes the cache fit again. `marks` say which apps are here as a whole, which may not hold after that.
+    pub fn trim(&self, marks: &Path, keep: &HashSet<Hash>) -> Result<()> {
+        let s = rustix::fs::statvfs(&self.dir)?;
+        let (free, total) = (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize);
+        let mut used = self.evict(u64::MAX, keep)?;
+        let limit = self.room.limit(used, free, total);
+        if used > limit {
+            let _ = fs::remove_dir_all(marks);
+            used = self.evict(limit, keep)?;
+        }
+        self.used.store(used, Ordering::Relaxed);
+        self.free.store(free, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Removes what was used longest ago, until the rest fits. Files in `keep` stay in any case.
-    pub fn evict(&self, limit: u64, keep: &HashSet<Hash>) -> Result<u64> {
+    fn evict(&self, limit: u64, keep: &HashSet<Hash>) -> Result<u64> {
         let mut all = vec![];
         for d in fs::read_dir(&self.dir)?.flatten() {
             for f in fs::read_dir(d.path())?.flatten() {
@@ -402,5 +439,19 @@ impl Cache {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drive_never_fills_up() {
+        let gb = 1u64 << 30;
+        assert_eq!(Room::Fixed(3 * gb).limit(9 * gb, 0, 100 * gb), 3 * gb);
+        assert_eq!(Room::Drive.limit(20 * gb, 30 * gb, 100 * gb), 40 * gb);
+        assert_eq!(Room::Drive.limit(2 * gb, 6 * gb, 20 * gb), 3 * gb);
+        assert_eq!(Room::Drive.limit(gb, gb, 100 * gb), 0);
     }
 }

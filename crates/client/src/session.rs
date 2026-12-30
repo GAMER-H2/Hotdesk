@@ -14,6 +14,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc::UnboundedReceiver, mpsc::UnboundedSender, oneshot, watch};
 
 use crate::{
+    config::Config,
     host::{self, Host},
     porthole::News,
     run::{self, Ctx, Order, Run, Tell},
@@ -69,6 +70,26 @@ pub struct Session {
     display: Option<p::Display>,
     speaker: Option<Speaker>,
     leaving: bool,
+    cfg: Config,
+    /// Whether the server wants to know the rest, and what it was told last.
+    more: bool,
+    told: Option<Local>,
+    /// Shells of this PC, by run.
+    shells: HashMap<RunId, Option<Shown>>,
+}
+
+/// The program that shows a shell. It ends when this is dropped.
+struct Shown(tokio::task::JoinHandle<()>);
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Their windows are none of Porthole's, so they get numbers it never uses.
+fn shell_window(run: RunId) -> u64 {
+    1 << 63 | run
 }
 
 async fn heard(s: &mut Option<Speaker>) -> Option<Option<Sound>> {
@@ -125,13 +146,30 @@ fn predict(d: &mut DeskState, me: ClientId, a: &Action) {
     }
 }
 
+/// Shows a shell of this PC in a window. The same program has the recovery tools, which can do that too.
+fn shell(window: WindowId, run: RunId, user: Option<u32>, tell: UnboundedSender<Tell>) -> Shown {
+    let mut c = tokio::process::Command::new(std::env::var_os("HOTDESK_RECOVERY").unwrap_or("hotdesk-recovery".into()));
+    c.args(["shell", &window.to_string()]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    if let Some(u) = user {
+        c.uid(u).gid(u);
+    }
+    Shown(tokio::spawn(async move {
+        let error = match c.status().await {
+            Ok(s) if s.success() => None,
+            Ok(s) => Some(format!("Its window ended with {s}.")),
+            Err(e) => Some(format!("It could not start: {e}.")),
+        };
+        let _ = tell.send(Tell::Ended { run, error });
+    }))
+}
+
 impl Session {
-    pub fn new(ctx: Arc<Ctx>, name: String, pin: std::path::PathBuf, speaker: Option<Speaker>, leaves: bool) -> Self {
+    pub fn new(ctx: Arc<Ctx>, cfg: Config, speaker: Option<Speaker>) -> Self {
         Self {
             ctx,
-            name,
+            name: cfg.name.clone(),
             server_id: None,
-            pin,
+            pin: cfg.pin(),
             desk: DeskState::default(),
             me: 0,
             mine: VecDeque::new(),
@@ -146,15 +184,20 @@ impl Session {
             runs: HashMap::new(),
             listening: HashMap::new(),
             locals: HashMap::new(),
-            pc: Pc { leaves, ..Pc::default() },
+            pc: Pc { leaves: cfg.session, ..Pc::default() },
             tells: false,
             display: None,
             speaker,
             leaving: false,
+            cfg,
+            more: false,
+            told: None,
+            shells: HashMap::new(),
         }
     }
 
     pub async fn run(mut self, mut link: UnboundedReceiver<Event>, mut port: UnboundedReceiver<News>, mut tell: UnboundedReceiver<Tell>, mut asks: UnboundedReceiver<Ask>) {
+        let mut look = tokio::time::interval(std::time::Duration::from_secs(5));
         while !(self.leaving && self.runs.is_empty()) {
             tokio::select! {
                 // What the user does goes first.
@@ -169,6 +212,7 @@ impl Session {
                     self.pc.sound = s;
                     self.report();
                 }
+                _ = look.tick() => self.look(),
                 Some(a) = asks.recv() => match a {
                     Ask::Status(to) => drop(to.send(self.status())),
                     Ask::Leave { now } => self.leave(now),
@@ -181,6 +225,9 @@ impl Session {
     fn leave(&mut self, now: bool) {
         tracing::info!("logging out, with {} apps open", self.runs.len());
         self.leaving = true;
+        for run in self.shells.keys().copied().collect::<Vec<_>>() {
+            self.shell_ended(run, None);
+        }
         for r in self.runs.values() {
             let _ = r.order.send(if now { Order::Quit } else { Order::Stop });
         }
@@ -195,6 +242,19 @@ impl Session {
     fn report(&self) {
         if self.tells {
             self.ctx.link.send(ToServer::Pc(Box::new(self.pc.clone())));
+        }
+    }
+
+    /// Tells the server about the shell and the storage of this PC, if there is news.
+    fn look(&mut self) {
+        let n = |x: &std::sync::atomic::AtomicU64| x.load(std::sync::atomic::Ordering::Relaxed);
+        // Rounded, so that it isn't news all the time.
+        let round = |b: u64| b.next_multiple_of(100_000_000);
+        let stored = |now| Stored { now, next: self.cfg.next_storage(), used: round(n(&self.ctx.cache.used)), free: round(n(&self.ctx.cache.free)) };
+        let local = Local { shell: true, storage: self.cfg.storage.map(stored) };
+        if self.told != Some(local.clone()) && self.more && self.trouble.is_none() {
+            self.ctx.link.send(ToServer::Local(local.clone()));
+            self.told = Some(local);
         }
     }
 
@@ -235,6 +295,7 @@ impl Session {
             Event::Live(w) => {
                 tracing::info!("connected to {}", w.server);
                 self.server_id = std::fs::read_to_string(&self.pin).ok().and_then(|s| DeviceId::parse(&s));
+                self.more = w.features.iter().any(|f| f == "local");
                 self.tells = w.features.iter().any(|f| f == "pc");
                 (self.me, self.desk) = (w.you, w.desk);
                 self.mine.clear();
@@ -246,12 +307,14 @@ impl Session {
                     tokio::spawn(async move { run::leftovers(&c).await });
                 }
                 // Windows that went while nobody listened.
-                let gone: Vec<WindowId> = self.desk.windows.iter().filter(|w| matches!(w.content, Content::Hosted { client, local, .. } if client == self.me && !self.locals.contains_key(&local))).map(|w| w.id).collect();
+                let gone: Vec<WindowId> = self.desk.windows.iter().filter(|w| matches!(w.content, Content::Hosted { client, local, .. } if client == self.me && !self.locals.contains_key(&local) && !self.shells.keys().any(|r| shell_window(*r) == local))).map(|w| w.id).collect();
                 for window in gone {
                     self.act(Action::Closed { window });
                 }
                 self.show();
                 self.report();
+                self.told = None;
+                self.look();
                 self.port(p::FromSession::Stalled(false));
                 self.port(p::FromSession::Freeze(None));
                 // The next message says which apps may go on, and until then all of them stay paused.
@@ -310,6 +373,9 @@ impl Session {
                 }
             }
             ToClient::LostRuns { runs } => {
+                for run in self.shells.keys().filter(|r| runs.contains(r)).copied().collect::<Vec<_>>() {
+                    self.shell_ended(run, None);
+                }
                 for (id, r) in &self.runs {
                     if runs.contains(id) {
                         // Never to go on again, as someone else may have its data now.
@@ -320,7 +386,10 @@ impl Session {
                 }
             }
             ToClient::CloseWindow { window } => {
-                if let Some(Content::Hosted { local, .. }) = self.desk.window(window).map(|w| w.content) {
+                if let Some(Content::Hosted { local, run, .. }) = self.desk.window(window).map(|w| w.content) {
+                    if self.shells.contains_key(&run) {
+                        return self.shell_ended(run, None);
+                    }
                     self.port(p::FromSession::CloseLocal { local });
                 }
             }
@@ -331,6 +400,22 @@ impl Session {
             }
             ToClient::Sound(c) => self.sound(sound::Do::Set(c)),
             ToClient::Leave => self.leave(false),
+            ToClient::OpenShell { run } => {
+                if self.leaving {
+                    return self.act(Action::Ended { run, error: None });
+                }
+                self.shells.insert(run, None);
+                self.presence();
+                self.act(Action::Opened { run, local: shell_window(run), title: format!("Terminal on {}", self.name), size: (700.0, 454.0 + 34.0) });
+            }
+            ToClient::Storage(s) => {
+                if self.cfg.storage.is_some() {
+                    if let Err(e) = self.cfg.save_storage(s) {
+                        tracing::warn!("the choice of storage can't be saved: {e:#}");
+                    }
+                    self.look();
+                }
+            }
             // It is among the notices.
             ToClient::AskMove { .. } => {}
             ToClient::Welcome(_) | ToClient::Pending { .. } | ToClient::Refused { .. } | ToClient::Pong { .. } => {}
@@ -345,7 +430,8 @@ impl Session {
             lease: *r.lease.lock().unwrap(),
             windows: self.desk.windows.iter().filter(|w| matches!(w.content, Content::Hosted { run, .. } if run == *id)).map(|w| w.id).collect(),
         };
-        let running = self.runs.iter().map(running).collect();
+        let mut running: Vec<Running> = self.runs.iter().map(running).collect();
+        running.extend(self.shells.keys().map(|r| Running { run: *r, app: "terminal".into(), lease: None, windows: vec![] }));
         let space = self.desk.clients.iter().find(|c| c.id == self.me).map(|c| c.space);
         self.ctx.link.update(|p| (p.running, p.space) = (running, space));
     }
@@ -365,6 +451,14 @@ impl Session {
             let kind = match w.content {
                 Content::Native(i) => {
                     wanted.push((format!("window:{}", w.id), i));
+                    p::WinKind::Native
+                }
+                Content::Hosted { client, run, .. } if client == self.me && self.shells.contains_key(&run) => {
+                    if let Some(s @ None) = self.shells.get_mut(&run)
+                        && self.port.is_some()
+                    {
+                        *s = Some(shell(w.id, run, self.ctx.user, self.ctx.tell.clone()));
+                    }
                     p::WinKind::Native
                 }
                 Content::Hosted { client, local, .. } if client == self.me => p::WinKind::Local(local),
@@ -411,6 +505,9 @@ impl Session {
                 self.port = None;
                 self.hosts.clear();
                 // Its Wayland windows went with it.
+                for run in self.shells.keys().copied().collect::<Vec<_>>() {
+                    self.shell_ended(run, None);
+                }
                 let all: Vec<u64> = self.locals.keys().copied().collect();
                 all.into_iter().for_each(|l| self.gone(l));
             }
@@ -498,6 +595,12 @@ impl Session {
         }
     }
 
+    fn shell_ended(&mut self, run: RunId, error: Option<String>) {
+        self.shells.remove(&run);
+        self.act(Action::Ended { run, error });
+        self.presence();
+    }
+
     // ---- Apps here ----------------------------------------------------------------------------------------------------
 
     fn tell(&mut self, t: Tell) {
@@ -514,6 +617,7 @@ impl Session {
             }
             Tell::Again { app } => self.act(Action::Launch { app, file: None }),
             Tell::Picture => self.show(),
+            Tell::Ended { run, error } if self.shells.contains_key(&run) => self.shell_ended(run, error),
             Tell::Ended { run, error } => {
                 self.runs.remove(&run);
                 self.listening.remove(&run);

@@ -1,0 +1,48 @@
+# A virtual PC in the browser, for trying Hotdesk without a real one. It only runs when you start it:
+#   docker compose -f vm.yaml up -d      A second one: docker compose -f vm.yaml --profile second up -d
+name: hotdesk-vm
+
+x-stevedore95:
+  title: Hotdesk VM
+  icon: https://raw.githubusercontent.com/GAMER-H2/hotdesk/main/assets/icon.svg
+  web: { service: pc, port: 8080, path: / }
+
+x-pc: &pc
+  build: { context: ., dockerfile: deploy/Dockerfile, target: pc }
+  image: hotdesk-pc:dev
+  # Shut down means off.
+  restart: "no"
+  init: true
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID]
+  security_opt: ["no-new-privileges:true"]
+  # KVM and the graphics card, if there are any. Each PC sees /dev in /host, and only these two open.
+  device_cgroup_rules: ["c 10:232 rwm", "c 226:* rwm"]
+  stop_grace_period: 20s
+
+services:
+  pc:
+    <<: *pc
+    container_name: hotdesk-vm
+    environment: { NAME: Desk-PC, TOKEN: "${HOTDESK_TOKEN:?run ./setup first}", PASSWORD: "${PASSWORD}" }
+    ports:
+      - "${WEB_ADDRESS:-0.0.0.0}:${PC_PORT:-7481}:8080"
+      # The same screen in noVNC's own page, with buttons to shut down, restart and reset.
+      - "${WEB_ADDRESS:-0.0.0.0}:${PC_MANAGE_PORT:-7483}:8081"
+    volumes: ["/dev:/host:ro", "pc:/data"]
+
+  laptop:
+    <<: *pc
+    profiles: [second]
+    container_name: hotdesk-vm-laptop
+    environment: { NAME: Laptop, TOKEN: "${HOTDESK_TOKEN}", PASSWORD: "${PASSWORD}", WIDTH: 1024, HEIGHT: 640 }
+    ports: ["${WEB_ADDRESS:-0.0.0.0}:${LAPTOP_PORT:-7482}:8080", "${WEB_ADDRESS:-0.0.0.0}:${LAPTOP_MANAGE_PORT:-7484}:8081"]
+    volumes: ["/dev:/host:ro", "laptop:/data"]
+
+# The server's network, so that it has to be there first.
+networks:
+  default: { name: hotdesk_default, external: true }
+
+volumes:
+  pc: { name: hotdesk_pc }
+  laptop: { name: hotdesk_laptop }

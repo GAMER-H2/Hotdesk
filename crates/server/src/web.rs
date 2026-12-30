@@ -28,6 +28,7 @@ use crate::{desk, session::Server};
 pub enum Cmd {
     Approve { code: String },
     Revoke { id: String },
+    Admin { id: String, on: bool },
     Import { what: String },
     Rollback { app: String },
     Remove { app: String },
@@ -108,7 +109,7 @@ fn overview(s: &Server) -> Value {
         .lock()
         .unwrap()
         .iter()
-        .map(|(id, d)| json!({ "id": id, "code": Hash::parse(id).map(|h| lift::DeviceId(h.0).code()), "name": d.name, "approved": d.approved, "online": s.is_online(d.client), "seen": d.seen }))
+        .map(|(id, d)| json!({ "id": id, "code": Hash::parse(id).map(|h| lift::DeviceId(h.0).code()), "name": d.name, "approved": d.approved, "admin": d.admin, "online": s.is_online(d.client), "seen": d.seen }))
         .collect();
     let apps: Vec<Value> = s
         .catalog
@@ -129,12 +130,16 @@ fn overview(s: &Server) -> Value {
     json!({ "server": s.name, "version": env!("CARGO_PKG_VERSION"), "devices": devices, "apps": apps, "states": states, "jobs": *s.jobs.lock().unwrap(), "stored": s.store.size() })
 }
 
-fn run(s: &Server, c: Cmd) -> Result<String> {
+pub fn run(s: &Server, c: Cmd) -> Result<String> {
     Ok(match c {
         Cmd::Approve { code } => format!("{} can join now.", s.approve(&code)?),
         Cmd::Revoke { id } => {
             s.revoke(&id)?;
             "Locked out.".into()
+        }
+        Cmd::Admin { id, on } => {
+            let name = s.set_admin(&id, on)?;
+            if on { format!("{name} is an admin now.") } else { format!("{name} is no admin any more.") }
         }
         Cmd::Import { what } => {
             let what = what.trim().to_string();
@@ -144,6 +149,7 @@ fn run(s: &Server, c: Cmd) -> Result<String> {
             let say = |t: &str| {
                 tracing::info!("{what}: {t}");
                 s.jobs.lock().unwrap().insert(what.clone(), t.into());
+                s.refresh_shells();
             };
             let r = crate::import::any(&s.store, &s.data, &what, &say).and_then(|r| s.publish(&r).map(|_| r));
             s.jobs.lock().unwrap().remove(&what);

@@ -1,6 +1,6 @@
-# The server, and a virtual PC to use it with.
+# The server, its terminals, the package for real PCs, and a virtual PC.
 #
-# Targets: server, pc. With BINARIES set to an image that has them in /out, nothing is compiled.
+# Targets: server, shell, package, pc. With BINARIES set to an image that has them in /out, nothing is compiled.
 ARG BINARIES=build
 
 FROM archlinux:base-devel AS build
@@ -9,7 +9,7 @@ RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon p
 ENV CARGO_TARGET_DIR=/target CARGO_PROFILE_RELEASE_DEBUG=0
 # Exact versions, so an update of them is never missed because of Docker's cache.
 ARG PORTHOLE=34d0f4fbe9358747a066351aae11ac668661d6ab
-ARG DMFL=8caf75e8433fa17e38cfc624f4dd5f52411dd376
+ARG DMFL=d1a2f1c311ef36f6c6eb268b0334c5507760f7c9
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --rev $PORTHOLE porthole
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --rev $DMFL dmfl-ui-host
 COPY Cargo.toml Cargo.lock /src/
@@ -17,6 +17,9 @@ COPY crates /src/crates
 COPY apps /src/apps
 RUN cd /src && cargo build --locked --release -p hotdesk-server -p hotdesk-client -p hotdesk-recovery \
  && cp /target/release/hotdesk-server /target/release/hotdesk-client /target/release/hotdesk-recovery /out/bin/
+# Static, because admins may change every library where it runs.
+RUN cd /src && RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release --target x86_64-unknown-linux-gnu -p hotdesk-shell \
+ && cp /target/x86_64-unknown-linux-gnu/release/hotdesk-shell /out/bin/
 
 FROM ${BINARIES} AS binaries
 
@@ -24,17 +27,26 @@ FROM ${BINARIES} AS binaries
 FROM archlinux:base AS server
 RUN pacman -Syu --noconfirm --needed flatpak ostree ca-certificates && pacman -Scc --noconfirm
 COPY --from=binaries /out/bin/hotdesk-server /usr/bin/
-RUN useradd -u 1000 -d /data/home -M hotdesk && install -d -o 1000 -g 1000 /data
+RUN useradd -u 1000 -d /data/home -M hotdesk && install -d -o 1000 -g 1000 /data /data/home
 USER 1000:1000
 ENV HOTDESK_DATA=/data HOTDESK_WEB=0.0.0.0:8080 HOME=/tmp
 VOLUME /data
 CMD ["hotdesk-server", "run"]
 
+# ---- Where the terminals of the server are: a small Arch system that admins can change ----
+FROM archlinux:base AS shell
+RUN pacman -Syu --noconfirm --needed sudo less nano && pacman -Scc --noconfirm
+# The socket in /run/hotdesk-shell is for the server, which is in group 7480. The user here isn't.
+RUN useradd -u 1000 -M -d /home/hotdesk -s /bin/bash hotdesk && install -d -o 1000 -g 1000 /home/hotdesk && install -d /run/hotdesk-shell \
+ && echo "hotdesk ALL=(ALL:ALL) ALL" > /etc/sudoers.d/hotdesk && chmod 440 /etc/sudoers.d/hotdesk && passwd -l root
+COPY --from=binaries /out/bin/hotdesk-shell /hotdesk-shell
+CMD ["/hotdesk-shell"]
+
 # ---- For real PCs: docker build --target package -o . -f deploy/Dockerfile . ----
 FROM archlinux:base-devel AS pack
 COPY deploy/session /pack
 COPY --from=binaries /out/bin /pack/bin
-RUN chown -R nobody /pack && cd /pack && runuser -u nobody -- env PKGDEST=/pack makepkg --nodeps && mkdir /out && cp *.pkg.tar.zst /out/hotdesk-client-x86_64.pkg.tar.zst
+RUN rm -f /pack/bin/hotdesk-s* && chown -R nobody /pack && cd /pack && runuser -u nobody -- env PKGDEST=/pack makepkg --nodeps && mkdir /out && cp *.pkg.tar.zst /out/hotdesk-client-x86_64.pkg.tar.zst
 
 FROM scratch AS package
 COPY --from=pack /out /

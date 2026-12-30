@@ -1,0 +1,16 @@
+[package]
+name = "hotdesk-terminal"
+description = "A terminal in a window, for a shell here or on the server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dmfl-sdk.workspace = true
+portable-pty = "0.9"
+rustix = { version = "1", features = ["fs", "process"] }
+serde_json.workspace = true
+tracing.workspace = true
+vt100 = "0.16"

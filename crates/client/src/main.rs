@@ -42,7 +42,9 @@ Environment:
   HOTDESK_KEYS           the key of this PC and the address of its server, if they are kept elsewhere
   HOTDESK_RUN            sockets and mounts (/run/hotdesk)
   HOTDESK_USER           user ID that apps run as, if this runs as root (1000)
-  HOTDESK_CACHE_GB       room for programs (20)
+  HOTDESK_CACHE_GB       room for programs (20, or most of the drive if HOTDESK_STORAGE says so)
+  HOTDESK_PROGRAMS       folder for programs, if not in HOTDESK_DATA
+  HOTDESK_STORAGE        memory, session or keep: what that folder is, for PCs where the user can choose
   HOTDESK_FILL_GB        apps up to this size are completed in the background (3)
   HOTDESK_SYNC_SECONDS   how often the data of running apps goes to the server (10)";
 
@@ -155,17 +157,22 @@ async fn run() -> Result<()> {
     let owner = cfg.user.unwrap_or(rustix::process::getuid().as_raw());
     let docs = docs::mount(link.clone(), &cfg.run.join("files"), owner).inspect_err(|e| tracing::error!("no shared files for apps: {e:#}")).ok();
     let (tell, tells) = unbounded_channel();
+    let drive = cfg.storage.is_some_and(|s| s != lift::Storage::Memory);
+    let room = match cfg.cache {
+        None if drive => cache::Room::Drive,
+        n => cache::Room::Fixed(n.unwrap_or(20 << 30)),
+    };
     let ctx = Arc::new(run::Ctx {
-        cache: cache::Cache::open(&cfg.data.join("programs"), link.clone())?,
+        cache: cache::Cache::open(&cfg.programs.join("programs"), link.clone(), room)?,
         link: link.clone(),
         data: cfg.data.clone(),
+        programs: cfg.programs.clone(),
         run: cfg.run.clone(),
         store: hotdesk_store::Store::open(&cfg.data.join("chunks"))?,
         files: docs.as_ref().map(|_| cfg.run.join("files")),
         user: cfg.user,
         pulse: sound::socket().filter(|_| cfg.user.is_none()),
         fill: cfg.fill,
-        limit: cfg.cache,
         sync: Duration::from_secs(cfg.sync.max(1)),
         mounts: Mutex::default(),
         tell,
@@ -178,14 +185,14 @@ async fn run() -> Result<()> {
         }
     });
     if cfg.session {
-        // Programs are in memory then, so there is less room for them, and nobody to notice when it runs out.
+        // The PC is also used for other things, and nobody would notice before its memory or drive is full.
         let c = ctx.clone();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_secs(15));
-                if let Err(e) = c.cache.evict(c.limit, &Default::default()) {
+                if let Err(e) = c.cache.trim(&c.programs.join("complete"), &Default::default()) {
                     tracing::warn!("cache: {e:#}");
                 }
+                std::thread::sleep(Duration::from_secs(15));
             }
         });
     }
@@ -205,7 +212,7 @@ async fn run() -> Result<()> {
         }
     });
     let speaker = if cfg.user.is_none() { sound::start() } else { None };
-    let s = session::Session::new(ctx, cfg.name.clone(), cfg.pin(), speaker, cfg.session);
+    let s = session::Session::new(ctx, cfg.clone(), speaker);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).context("signals")?;
     let mut all = std::pin::pin!(s.run(events, port_rx, tells, asked));
     tokio::select! {

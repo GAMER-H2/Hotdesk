@@ -4,7 +4,6 @@ mod files;
 mod notes;
 mod settings;
 mod shell;
-mod terminal;
 
 use std::{
     any::Any,
@@ -15,31 +14,31 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use dmfl_sdk::{
-    App, Instance, Logic, Outcome, compile,
-    scene::{Up, encode},
+    App, Cx, Instance, Logic, Outcome, compile,
+    scene::{Up, Value, encode},
 };
+use hotdesk_terminal::Terminal;
+pub use hotdesk_terminal::{Post, Resized};
 use lift::{Action, ClientId, InstanceId, Shell};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use shell::ShellState;
 
-use crate::{home::Home, pcs::PcAsk};
+use crate::{home::Home, pcs::PcAsk, web::Cmd};
 
 /// What an app can ask of the server.
 pub enum Ask {
     Act(ClientId, Action),
     Pc(ClientId, PcAsk),
+    /// A shell on that PC, seen only there.
+    ShellOf(ClientId),
+    /// Changes to the apps on the server. Whoever asks for them has to be an admin.
+    Apps(ClientId, Cmd),
     /// Answers an offer to move an app here, or to start it with a profile of its own.
     Elsewhere { by: ClientId, prompt: u64, move_it: bool },
     /// What to open again after a restart.
     Remember(Option<String>),
 }
-
-/// The content of the window has a new size, in units.
-pub struct Resized(pub f32, pub f32);
-
-/// Hands an event to an app from outside of its logic.
-pub type Post = Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>;
 
 /// What logic gets to work with.
 pub struct Sys {
@@ -48,6 +47,8 @@ pub struct Sys {
     pub file: Option<String>,
     /// Which app this is, among those that run.
     pub id: InstanceId,
+    /// Opened by an admin, and only for admins.
+    pub admin: bool,
 }
 
 type Make = fn(Sys) -> Box<dyn Logic>;
@@ -62,9 +63,51 @@ struct Kind {
 const KINDS: &[Kind] = &[
     Kind { id: "files", summary: "The files of this desktop", source: include_str!("../../../apps/files.dmfl"), make: files::make },
     Kind { id: "notes", summary: "Write together", source: include_str!("../../../apps/notes.dmfl"), make: notes::make },
-    Kind { id: "settings", summary: "Display and sound", source: include_str!("../../../apps/settings.dmfl"), make: settings::make },
-    Kind { id: "terminal", summary: "A shell on the server", source: include_str!("../../../apps/terminal.dmfl"), make: terminal::make },
+    Kind { id: "settings", summary: "Screen, sound, storage and apps", source: include_str!("../../../apps/settings.dmfl"), make: settings::make },
+    Kind { id: "terminal", summary: "A shell on the server", source: hotdesk_terminal::WINDOW, make: terminal },
 ];
+
+/// What everyone else sees of an admin's window.
+const LOCKED: (&str, &str) = ("locked", include_str!("../../../apps/locked.dmfl"));
+
+/// The socket of `hotdesk-shell`. Without one, shells run next to the server and as its user, which is only fine where
+/// every PC is trusted with everything.
+fn shells() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOTDESK_SHELL").filter(|p| !p.is_empty()).map(Into::into)
+}
+
+struct OnServer {
+    terminal: Terminal,
+    admin: bool,
+}
+
+fn terminal(sys: Sys) -> Box<dyn Logic> {
+    let open = match shells() {
+        Some(s) => hotdesk_terminal::behind(&s, sys.admin),
+        None => hotdesk_terminal::local(Some(&sys.home.root), None),
+    };
+    Box::new(OnServer { terminal: Terminal::new(open, (24, 86), sys.post), admin: sys.admin })
+}
+
+impl Logic for OnServer {
+    fn start(&mut self, cx: &mut Cx) {
+        cx.set("place", if self.admin { "On the server, as an admin" } else { "On the server" });
+        cx.set("title", if self.admin { "Terminal (admin)" } else { "Terminal" });
+        cx.set("more", true);
+        self.terminal.start(cx);
+    }
+
+    fn call(&mut self, cx: &mut Cx, func: &str, args: &[Value], viewer: u32) {
+        match func {
+            "here" => cx.ask(Ask::ShellOf(viewer)),
+            _ => self.terminal.call(cx, func, args, viewer),
+        }
+    }
+
+    fn event(&mut self, cx: &mut Cx, e: Box<dyn Any + Send>) {
+        self.terminal.event(cx, e);
+    }
+}
 
 const SHELL: [(&str, &str); 3] =
     [("panel", include_str!("../../../apps/panel.dmfl")), ("launcher", include_str!("../../../apps/launcher.dmfl")), ("notices", include_str!("../../../apps/notices.dmfl"))];
@@ -130,18 +173,27 @@ pub struct Natives {
     apps: HashMap<&'static str, Arc<App>>,
     running: Mutex<HashMap<InstanceId, Arc<Running>>>,
     home: Arc<Home>,
+    pub locked: Arc<Running>,
+}
+
+struct Still;
+
+impl Logic for Still {
+    fn call(&mut self, _: &mut Cx, _: &str, _: &[Value], _: u32) {}
 }
 
 impl Natives {
     pub fn new(home: Arc<Home>) -> Result<Self> {
-        let sources = KINDS.iter().map(|k| (k.id, k.source)).chain(SHELL);
+        let sources = KINDS.iter().map(|k| (k.id, k.source)).chain(SHELL).chain([LOCKED]);
         let apps = sources
             .map(|(id, src)| {
                 let app = compile(&format!("{id}.dmfl"), src, &|_| None).map_err(|e| anyhow!("{e}"))?;
                 Ok((id, Arc::new(app)))
             })
-            .collect::<Result<_>>()?;
-        Ok(Self { apps, running: Mutex::default(), home })
+            .collect::<Result<HashMap<_, Arc<App>>>>()?;
+        let (app, _) = Instance::new(apps[LOCKED.0].clone(), Box::new(Still))?;
+        let locked = Arc::new(Running { inner: Mutex::new(Inner { app, viewers: HashMap::new() }) });
+        Ok(Self { apps, running: Mutex::default(), home, locked })
     }
 
     /// Entries for the launcher, with the size of their windows.
@@ -170,16 +222,16 @@ impl Natives {
     }
 
     /// Starts an app. `post` delivers what it hears from its own threads.
-    pub fn start(&self, id: InstanceId, app: &str, file: Option<String>, post: Post) -> Result<After> {
+    pub fn start(&self, id: InstanceId, app: &str, file: Option<String>, admin: bool, post: Post) -> Result<After> {
         let k = KINDS.iter().find(|k| k.id == app).context("no such app")?;
-        self.put(id, app, k.make, Sys { home: self.home.clone(), post, file, id })
+        self.put(id, app, k.make, Sys { home: self.home.clone(), post, file, id, admin })
     }
 
     /// Starts the taskbar and its like for a client.
     pub fn start_shell(&self, client: ClientId, post: Post) -> Result<()> {
         for (s, (name, _)) in Shell::ALL.into_iter().zip(SHELL) {
             if self.get(s.instance(client)).is_none() {
-                self.put(s.instance(client), name, |_| shell::make(s, client), Sys { home: self.home.clone(), post: post.clone(), file: None, id: s.instance(client) })?;
+                self.put(s.instance(client), name, |_| shell::make(s, client), Sys { home: self.home.clone(), post: post.clone(), file: None, id: s.instance(client), admin: false })?;
             }
         }
         Ok(())

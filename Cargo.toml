@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/GAMER-H2/hotdesk"
@@ -11,6 +11,7 @@ repository = "https://github.com/GAMER-H2/hotdesk"
 [workspace.dependencies]
 anyhow = "1"
 hotdesk-store = { path = "crates/store" }
+hotdesk-terminal = { path = "crates/terminal" }
 lift = { git = "https://github.com/GAMER-H2/lift" }
 dmfl-scene = { git = "https://github.com/GAMER-H2/dmfl" }
 dmfl-sdk = { git = "https://github.com/GAMER-H2/dmfl" }
