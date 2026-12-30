@@ -13,5 +13,12 @@ not share anything, large files took too long, and a crash lost the last seconds
 - An app is open on one PC at a time for each login. Most can't share their data between two copies that run.
 - Locks only count on one PC.
 
-**Open:** large data in the home folder, such as games of Steam, is read over the network each time the PC
-has forgotten it. It may need a cache on the drive.
+**Games** are too large to read over the network each time. If [programs may be on the drive](09-storage.md), so
+may what was read of them.
+
+- A copy belongs to one state of a file: its number, size and both times. The server sets the time of the last change itself, so no
+  program can hide one. A change makes another copy, and the old one goes when room is needed.
+- While a file is open, the PC asks at most once a second whether it is still the same, as the kernel does for its own copy.
+- A part is only kept if the file is the same after reading it, and hasn't changed for 40 seconds. The kernel can take 35 to notice
+  what a program writes through a mapping.
+- Writing always goes to the server.

@@ -1,10 +1,12 @@
-# 9. Programs on the drive of a PC, if the user wants
+# 9. Programs and games on the drive of a PC, if the user wants
 
 **Decided:** the user chooses for each PC whether programs are in memory, on the drive until they
 log out, or on the drive for good. In memory is what counts until then.
 
 - Only programs are meant, so the system of the server without the home folders. Nearly all of it is the same files
   that anyone can download.
+- Games in the home folder count as programs, but nothing else there: only files of 128 KiB and more, in the folders where
+  Steam, Prism Launcher and Bottles keep games, and in `~/Games`. See [10](10-home-folder.md).
 - They aren't encrypted. A user can't make an encrypted folder without `root`, or without another
   layer that every read of a game would pass through. It does show which apps were used.
 - The PC keeps the choice itself, in `~/.config/hotdesk/storage`, because it needs it before it

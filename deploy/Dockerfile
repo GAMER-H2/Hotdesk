@@ -23,6 +23,12 @@ RUN cd /src && RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --
 
 FROM ${BINARIES} AS binaries
 
+# ---- paru, for programs from the AUR. It is a package like any other there, and updates itself ----
+FROM archlinux:base-devel AS paru
+RUN pacman -Syu --noconfirm --needed git rust && rm -rf /var/cache/pacman/pkg/* && useradd -m build && mkdir /out
+RUN su build -c 'cd && git clone -q --depth 1 https://aur.archlinux.org/paru.git && cd paru && makepkg' \
+ && rm -f /home/build/paru/paru-debug-* && cp /home/build/paru/paru-*.pkg.tar.zst /out/
+
 # ---- The server: an ordinary Arch system, with the apps for all PCs ----
 FROM archlinux:base-devel AS server
 # The image leaves out manuals and translations, which people may want here.
@@ -30,6 +36,9 @@ RUN sed -i '/^NoExtract/d' /etc/pacman.conf \
  && pacman -Syu --noconfirm glibc sudo git less nano man-db bash-completion dbus xdg-utils firefox supertuxkart \
       mesa vulkan-radeon vulkan-intel libpulse pulseaudio-alsa noto-fonts noto-fonts-emoji adwaita-cursors \
  && rm -rf /var/cache/pacman/pkg/*
+COPY --from=paru /out /tmp/paru
+# With the best results last, where they are next to the question.
+RUN pacman -U --noconfirm /tmp/paru/*.pkg.tar.zst && rm -r /tmp/paru && sed -i 's/^#BottomUp$/BottomUp/' /etc/paru.conf && grep -qx BottomUp /etc/paru.conf
 COPY deploy/server /etc
 RUN chmod 750 /etc/sudoers.d && chmod 440 /etc/sudoers.d/wheel && passwd -l root \
  && chmod 755 /etc/skel/.config && chmod 644 /etc/skel/.config/* && cd /etc/skel && mkdir Desktop Documents Downloads Music Pictures Videos

@@ -114,7 +114,7 @@
             {/each}
             {#if later}<span class="note">This counts from your next login on this PC.</span>{/if}
             <span class="dim">{room}</span>
-            <span class="dim">Your home folder stays on the server. Programs there aren't encrypted.</span>
+            <span class="dim">Games in your home folder count as programs. The rest of it stays on the server. Nothing on the drive is encrypted.</span>
           </section>
         {/if}
       </div>

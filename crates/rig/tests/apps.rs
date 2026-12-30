@@ -189,6 +189,68 @@ fn programs_stay_on_the_drive_if_they_may() {
     assert_eq!(again, 0, "all of it was on the drive");
 }
 
+/// Those in the home folder, unlike anything else in there.
+#[test]
+fn games_stay_on_the_drive_if_they_may() {
+    install(None);
+    let dir = folder();
+    let s = Server::new(dir.path());
+    let (game, letter) = (s.home().join("Games/big"), s.home().join("Documents/big"));
+    let script = format!(
+        "for f in {} {}; do mkdir -p $(dirname $f); (echo start-$(basename $(dirname $f)); head -c 3000000 /dev/zero | tr '\\0' x) > $f; done; chown -R rig-alex: {}",
+        game.display(),
+        letter.display(),
+        s.home().display()
+    );
+    assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
+    let drive = dir.path().join("drive");
+    let env = [("HOTDESK_SESSION", "1"), ("HOTDESK_STORAGE", "keep"), ("HOTDESK_CACHE_GB", "1"), ("HOTDESK_PROGRAMS", drive.to_str().unwrap())];
+    let mut a = Pc::with(&s, "Desk PC", (1280, 720), &env);
+    a.live();
+    // What changed just now isn't kept.
+    pause(42_000);
+    let has = |what: &str| {
+        let o = Command::new("grep").args(["-rl", what]).arg(&drive).output().unwrap();
+        String::from_utf8(o.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+    };
+    let shell = |a: &mut Pc| {
+        a.launch("shell");
+        let (_, r) = a.wait_window("Shell");
+        pause(600);
+        a.click(r.x + 100.0, r.y + 100.0);
+    };
+    let done = |note: &str| until("the app to have done it", || Some(read(s.home().join(note))).filter(|t| t.ends_with('\n')));
+    shell(&mut a);
+    a.text("cat Games/big Documents/big | wc -c > one\n");
+    assert_eq!(done("one").trim(), "6000028");
+    let copy = until("the game on the drive", || has("start-Games").pop());
+    assert_eq!(has("start-Documents").len(), 0, "a letter isn't a game");
+    pause(1500);
+    a.leave();
+
+    // Were this what the app sees next time, it would be from the drive.
+    let f = std::fs::File::options().write(true).open(&copy).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, b"drive", 0).unwrap();
+    a.start(&env);
+    a.live();
+    shell(&mut a);
+    let again = "import os, time\n\
+        f = os.open('Games/big', os.O_RDONLY)\n\
+        def say(to): b = os.pread(f, 11, 0).decode(); open(to, 'w').write(b + '\\n')\n\
+        say('two')\n\
+        while not os.path.exists('now'): time.sleep(0.1)\n\
+        time.sleep(1.5); os.fstat(f); say('three')\n";
+    std::fs::write(s.home().join("again.py"), again).unwrap();
+    a.text("python3 again.py\n");
+    assert_eq!(done("two").trim(), "drive-Games");
+    // Not even an app that has it open gets the old one, once it was changed.
+    let f = std::fs::File::options().write(true).open(&game).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, b"fresh", 0).unwrap();
+    std::fs::write(s.home().join("now"), "").unwrap();
+    assert_eq!(done("three").trim(), "fresh-Games");
+    a.leave();
+}
+
 /// `hotdesk run` in a terminal of the server.
 #[test]
 fn a_terminal_opens_programs_on_its_pc() {

@@ -1,6 +1,8 @@
 //! The home folder on the server, for one run of an app. Every call of the app is done there, on the real files, so
 //! both sides always see the same. Two things make that fast enough: what was read stays in the memory of this PC for
 //! as long as the file is the same, and small writes are collected for a moment and sent together.
+//!
+//! If programs may be on the drive of this PC, so may games. What is read of those stays there, for the next time.
 
 use std::{
     collections::HashMap,
@@ -11,19 +13,22 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result};
 use fuser::{Request as Request_, *};
-use lift::{Class, Failure, HomeRequest as Ask, Login, Moment, Name, Part, Place, Request, Response, RunId, Stat, Time, link::Link, net};
+use lift::{Class, Failure, Hash, HomeRequest as Ask, Login, Moment, Name, Part, Place, Request, Response, RunId, Stat, Time, link::Link, net};
 use rustix::fs::OFlags;
 use tokio::{
     runtime::Handle,
     sync::{Mutex as Slow, watch},
 };
 
-use crate::run::call;
+use crate::{
+    cache::{BLOCK, Cache, Copy},
+    run::call,
+};
 
 /// How long the kernel believes what it was told about names, sizes and rights.
 const TTL: Duration = Duration::from_secs(1);
@@ -34,6 +39,13 @@ const BYTES: usize = 1 << 20;
 /// Whoever owns files that aren't the login's, as this PC knows no others.
 const NOBODY: u32 = 65534;
 const ROOT: u64 = 1;
+/// Where games are. Nothing else of a home folder is ever on the drive, because it may be private.
+const GAMES: [&str; 4] = ["Games/", ".local/share/Steam/steamapps/", ".local/share/PrismLauncher/", ".local/share/bottles/"];
+/// Smaller files aren't worth it, and may hold a password.
+const LARGE: u64 = 128 << 10;
+/// Files that changed later than this may do so again without a new time, as the server's kernel takes up to 35 seconds
+/// to notice what is written through a mapping.
+const QUIET: Duration = Duration::from_secs(40);
 
 type Res<T> = Result<T, Errno>;
 /// The contents of a file at some time.
@@ -189,6 +201,30 @@ struct File {
     flags: OFlags,
 }
 
+/// What an open file has on the drive.
+struct Kept {
+    copy: Arc<Copy>,
+    /// The file as it was then. The copy only counts while it is the same.
+    then: Stat,
+    /// When that was last so, or nothing if it isn't any more.
+    checked: Mutex<Option<Instant>>,
+}
+
+fn same(a: &Stat, b: &Stat) -> bool {
+    (version(a), a.ctime) == (version(b), b.ctime)
+}
+
+/// Whether a file may be on the drive.
+fn game(path: &[u8], s: &Stat) -> bool {
+    kind(s.mode) == FileType::RegularFile
+        && s.size >= LARGE
+        && GAMES.iter().any(|g| path.starts_with(g.as_bytes()))
+        && [s.mtime, s.ctime].iter().all(|t| SystemTime::now().duration_since(time(*t)).is_ok_and(|d| d > QUIET))
+}
+
+/// Where games go, and which server they are from.
+pub type Drive = (Arc<Cache>, Hash);
+
 struct Shared {
     link: Link,
     run: RunId,
@@ -196,6 +232,8 @@ struct Shared {
     next: AtomicU64,
     tree: Mutex<Tree>,
     files: Mutex<HashMap<u64, File>>,
+    drive: Option<Drive>,
+    kept: Mutex<HashMap<u64, Arc<Kept>>>,
     dirs: Mutex<HashMap<u64, Arc<Vec<(Name, Stat)>>>>,
     /// By file, as several that are open can be the same one.
     pending: Mutex<HashMap<u64, Arc<Slow<Pending>>>>,
@@ -529,6 +567,7 @@ impl Shared {
             (t.path(ino)?, t.nodes.get(&ino).ok_or(Errno::ESTALE)?.there)
         };
         let file = self.next.fetch_add(1, Ordering::Relaxed);
+        let name = path.clone();
         let s = self.stat(Ask::Open { file, path, flags: flags.bits(), mode: 0 }).await?;
         if s.ino != there {
             let _ = self.ask(Ask::Close { file }).await;
@@ -536,6 +575,17 @@ impl Shared {
         }
         let changed = self.tree.lock().unwrap().seen(ino, &s);
         self.opened(ino, file, flags);
+        if let Some((cache, server)) = &self.drive
+            && flags & OFlags::ACCMODE == OFlags::RDONLY
+            && !flags.contains(OFlags::TRUNC)
+            && game(&name.0, &s)
+        {
+            let id = Hash::of(&postcard::to_stdvec(&("home", server, s.ino, s.size, s.mtime, s.ctime)).expect("always encodes"));
+            match cache.copy(id, s.size) {
+                Ok(copy) => drop(self.kept.lock().unwrap().insert(file, Arc::new(Kept { copy, then: s, checked: Mutex::new(Some(Instant::now())) }))),
+                Err(e) => tracing::warn!("cache: {e:#}"),
+            }
+        }
         Ok((file, !changed && !flags.contains(OFlags::TRUNC)))
     }
 
@@ -552,6 +602,7 @@ impl Shared {
         self.drain(ino).await;
         // First here, so that nobody asks for it any more.
         self.files.lock().unwrap().remove(&file);
+        self.kept.lock().unwrap().remove(&file);
         {
             let mut t = self.tree.lock().unwrap();
             if let Some(n) = t.nodes.get_mut(&ino) {
@@ -563,6 +614,62 @@ impl Shared {
             }
         }
         let _ = self.ask(Ask::Close { file }).await;
+    }
+
+    // ---- Reads --------------------------------------------------------------------------------------------------------
+
+    async fn read(self: &Arc<Self>, ino: u64, file: u64, at: u64, len: u32) -> Res<Vec<u8>> {
+        self.drain(ino).await;
+        let kept = self.kept.lock().unwrap().get(&file).cloned();
+        if let Some(k) = kept
+            && self.current(ino, file, &k).await?
+        {
+            return self.read_kept(file, k, at, len).await;
+        }
+        self.fetch(file, at, len).await
+    }
+
+    async fn fetch(&self, file: u64, at: u64, len: u32) -> Res<Vec<u8>> {
+        if let Response::Blob(b) = self.ask_file(file, Ask::Read { file, at, len }).await? { Ok(b) } else { Err(Errno::EIO) }
+    }
+
+    /// Whether the file is still the one that was copied. Asks as often as the kernel does for its own copy.
+    async fn current(&self, ino: u64, file: u64, k: &Kept) -> Res<bool> {
+        let Some(checked) = *k.checked.lock().unwrap() else { return Ok(false) };
+        let known = self.tree.lock().unwrap().nodes.get(&ino).and_then(|n| n.known);
+        if checked.elapsed() < TTL && known == Some(version(&k.then)) {
+            return Ok(true);
+        }
+        self.check(file, k).await
+    }
+
+    async fn check(&self, file: u64, k: &Kept) -> Res<bool> {
+        let Response::Stat(s) = self.ask_file(file, Ask::Stat(Place::Open(file))).await? else { return Err(Errno::EIO) };
+        let mut c = k.checked.lock().unwrap();
+        *c = c.filter(|_| same(&s, &k.then)).map(|_| Instant::now());
+        Ok(c.is_some())
+    }
+
+    async fn read_kept(self: &Arc<Self>, file: u64, k: Arc<Kept>, at: u64, len: u32) -> Res<Vec<u8>> {
+        if let Some(b) = k.copy.read(at, len as usize) {
+            return Ok(b);
+        }
+        let end = (at + len as u64).min(k.copy.size);
+        let first = at / BLOCK * BLOCK;
+        let whole = end.next_multiple_of(BLOCK).min(k.copy.size) - first;
+        let data = self.fetch(file, first, whole as u32).await?;
+        let part = data.get((at - first) as usize..data.len().min((end - first) as usize)).unwrap_or_default().to_vec();
+        if data.len() as u64 == whole {
+            let s = self.clone();
+            // The app doesn't wait for this.
+            tokio::spawn(async move {
+                // If it is the same after reading, it was the same while reading.
+                if let (Ok(true), Some((cache, _))) = (s.check(file, &k).await, s.drive.clone()) {
+                    let _ = tokio::task::spawn_blocking(move || cache.keep(&k.copy, first, &data)).await;
+                }
+            });
+        }
+        Ok(part)
     }
 
     async fn list(&self, ino: u64, dir: u64) -> Res<Arc<Vec<(Name, Stat)>>> {
@@ -708,18 +815,7 @@ impl Filesystem for Fs {
     }
 
     fn read(&self, _: &Request_, ino: INodeNo, file: FileHandle, at: u64, len: u32, _: OpenFlags, _: Option<LockOwner>, reply: ReplyData) {
-        go!(
-            self,
-            reply,
-            |s| {
-                s.drain(ino.0).await;
-                s.ask_file(file.0, Ask::Read { file: file.0, at, len }).await
-            },
-            |r| match r {
-                Response::Blob(b) => reply.data(&b),
-                _ => reply.error(Errno::EIO),
-            }
-        );
+        go!(self, reply, |s| s.read(ino.0, file.0, at, len).await, |b| reply.data(&b));
     }
 
     fn write(&self, _: &Request_, ino: INodeNo, file: FileHandle, at: u64, data: &[u8], _: WriteFlags, _: OpenFlags, _: Option<LockOwner>, reply: ReplyWrite) {
@@ -843,7 +939,7 @@ pub struct Home {
 
 impl Home {
     /// Shows the home folder of this run. Everything in it belongs to `here`, if it belongs to the login there.
-    pub fn mount(link: Link, run: RunId, login: &Login, at: &Path, here: (u32, u32), rt: Handle) -> Result<Self> {
+    pub fn mount(link: Link, run: RunId, login: &Login, at: &Path, here: (u32, u32), drive: Option<Drive>, rt: Handle) -> Result<Self> {
         let shared = Arc::new(Shared {
             link,
             run,
@@ -851,6 +947,8 @@ impl Home {
             next: 1.into(),
             tree: Mutex::new(Tree::new()),
             files: Mutex::default(),
+            drive,
+            kept: Mutex::default(),
             dirs: Mutex::default(),
             pending: Mutex::default(),
             login: (login.uid, login.gid),
@@ -920,6 +1018,18 @@ mod tests {
         assert_eq!((path(&t, b).unwrap(), path(&t, c).unwrap()), ("c".into(), "other/a".into()));
         t.forget(c, 1);
         assert_eq!(t.names.len(), 2);
+    }
+
+    #[test]
+    fn only_games_may_be_on_the_drive() {
+        let s = |size, mtime| Stat { size, mode: 0o100644, mtime: Moment(mtime, 0), ..Stat::default() };
+        assert!(game(b"Games/a/b.pak", &s(LARGE, 5)));
+        assert!(game(b".local/share/Steam/steamapps/common/x", &s(LARGE, 5)));
+        assert!(!game(b".local/share/Steam/config/config.vdf", &s(LARGE, 5)));
+        assert!(!game(b"Documents/Games/a", &s(LARGE, 5)));
+        assert!(!game(b"Games/small", &s(LARGE - 1, 5)));
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+        assert!(!game(b"Games/new", &s(LARGE, now)));
     }
 
     #[test]

@@ -36,6 +36,8 @@ const STARTED: Duration = Duration::from_secs(45);
 pub struct Ctx {
     pub link: Link,
     pub cache: Arc<Cache>,
+    /// Whether that is on a drive, where games in the home folder may be too.
+    pub drive: bool,
     /// Caches of apps, and pictures.
     pub data: PathBuf,
     /// Files of the server, which may be on a drive.
@@ -193,7 +195,9 @@ async fn whole(ctx: &Arc<Ctx>, s: &StartApp, procs: &Arc<Procs>, mut orders: Unb
     };
     let here = (ctx.user.unwrap_or(rustix::process::getuid().as_raw()), ctx.user.unwrap_or(rustix::process::getgid().as_raw()));
     let home_at = ctx.run.join(format!("home-{}", s.run));
-    let home = Home::mount(ctx.link.clone(), s.run, &s.login, &home_at, here, tokio::runtime::Handle::current())?;
+    let server = fs::read(&ctx.pin).map_or(Hash([0; 32]), |b| Hash::of(&b));
+    let drive = ctx.drive.then(|| (ctx.cache.clone(), server));
+    let home = Home::mount(ctx.link.clone(), s.run, &s.login, &home_at, here, drive, tokio::runtime::Handle::current())?;
     let trace = files.trace();
     let r = async {
         let x11 = X11::listen(ctx, &wayland).inspect_err(|e| tracing::warn!("no X11 for {}: {e:#}", s.app)).ok();
@@ -206,7 +210,7 @@ async fn whole(ctx: &Arc<Ctx>, s: &StartApp, procs: &Arc<Procs>, mut orders: Unb
             x11: x11.as_ref().map(|x| x.number),
             run: &dir,
             sound: ctx.sound.as_deref(),
-            machine: fs::read(&ctx.pin).map_or(Hash([0; 32]), |b| Hash::of(&b)),
+            machine: server,
             user: ctx.user,
         };
         let child = sandbox::start(p, procs).await?;

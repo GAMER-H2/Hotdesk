@@ -5,13 +5,13 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::Write,
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -159,9 +159,95 @@ fn map(blob: &Path) -> Option<Map> {
     postcard::from_bytes(&fs::read(blob.with_extension("map")).ok()?).ok()
 }
 
+/// Size of the parts in which a [`Copy`] arrives.
+pub const BLOCK: u64 = 128 << 10;
+
+/// A file of a home folder at one time, as far as it was read. It is a sparse file too, with a note beside it.
+pub struct Copy {
+    pub size: u64,
+    file: File,
+    path: PathBuf,
+    have: Mutex<Bits>,
+    unsaved: AtomicUsize,
+}
+
+/// Which blocks are there, in the file with this number. Were the file made anew, the note would be about another one.
+#[derive(Serialize, Deserialize)]
+struct Bits {
+    file: u64,
+    bits: Vec<u64>,
+}
+
+impl Copy {
+    fn open(path: PathBuf, size: u64) -> Result<Self> {
+        let file = File::options().read(true).write(true).create(true).truncate(false).open(&path)?;
+        let m = file.metadata()?;
+        let words = size.div_ceil(BLOCK).div_ceil(64) as usize;
+        let old = fs::read(path.with_extension("bits")).ok().and_then(|b| postcard::from_bytes::<Bits>(&b).ok());
+        let have = old.filter(|b| m.len() == size && b.file == m.ino() && b.bits.len() == words).unwrap_or(Bits { file: m.ino(), bits: vec![0; words] });
+        file.set_len(size)?;
+        // The oldest go first when there is no room.
+        file.set_modified(std::time::SystemTime::now())?;
+        Ok(Self { size, file, path, have: Mutex::new(have), unsaved: 0.into() })
+    }
+
+    /// What is there of these bytes, if that is all of them.
+    pub fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+        let end = (at + len as u64).min(self.size);
+        if at >= end {
+            return Some(vec![]);
+        }
+        {
+            let h = self.have.lock().unwrap();
+            if !(at / BLOCK..end.div_ceil(BLOCK)).all(|i| h.bits[i as usize / 64] >> (i % 64) & 1 == 1) {
+                return None;
+            }
+        }
+        let mut b = vec![0; (end - at) as usize];
+        self.file.read_exact_at(&mut b, at).ok()?;
+        Some(b)
+    }
+
+    /// Takes whole blocks, or the end of the file.
+    fn put(&self, at: u64, data: &[u8]) -> Result<()> {
+        let end = at + data.len() as u64;
+        ensure!(at % BLOCK == 0 && end <= self.size && (end % BLOCK == 0 || end == self.size), "not whole blocks");
+        self.file.write_all_at(data, at)?;
+        let mut h = self.have.lock().unwrap();
+        (at / BLOCK..end.div_ceil(BLOCK)).for_each(|i| h.bits[i as usize / 64] |= 1 << (i % 64));
+        drop(h);
+        if self.unsaved.fetch_add(1, Ordering::Relaxed) >= 256 {
+            self.save();
+        }
+        Ok(())
+    }
+
+    fn save(&self) {
+        if self.unsaved.swap(0, Ordering::Relaxed) == 0 {
+            return;
+        }
+        // The data first, as with programs.
+        let note = postcard::to_stdvec(&*self.have.lock().unwrap()).expect("always encodes");
+        let tmp = self.path.with_extension("newbits");
+        if let Err(e) = self.file.sync_data().and_then(|_| fs::write(&tmp, note)).and_then(|_| fs::rename(&tmp, self.path.with_extension("bits"))) {
+            tracing::warn!("cache: {e:#}");
+        }
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        self.save();
+    }
+}
+
 pub struct Cache {
     dir: PathBuf,
     open: Mutex<HashMap<Hash, Weak<Blob>>>,
+    copies: Mutex<HashMap<Hash, Weak<Copy>>>,
+    /// Bytes that copies may still take, and when that was found out.
+    left: AtomicI64,
+    looked: Mutex<Option<Instant>>,
     /// Where chunks of larger files are, so a new version of a file takes what it can from the old one.
     index: Mutex<HashMap<Hash, (Hash, u64)>>,
     link: Link,
@@ -205,7 +291,7 @@ impl Cache {
         for i in 0..=255u8 {
             fs::create_dir_all(dir.join(format!("{i:02x}")))?;
         }
-        let c = Arc::new(Self { dir: dir.into(), open: Mutex::default(), index: Mutex::default(), link, busy: Mutex::default(), stats: Stats::default(), room, used: 0.into(), free: 0.into() });
+        let c = Arc::new(Self { dir: dir.into(), open: Mutex::default(), copies: Mutex::default(), left: 0.into(), looked: Mutex::default(), index: Mutex::default(), link, busy: Mutex::default(), stats: Stats::default(), room, used: 0.into(), free: 0.into() });
         let d = c.clone();
         std::thread::spawn(move || d.load());
         Ok(c)
@@ -215,7 +301,7 @@ impl Cache {
         for d in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
                 let name = f.file_name().to_string_lossy().into_owned();
-                if name.contains(".tmp") || name.ends_with(".newmap") {
+                if name.contains(".tmp") || name.ends_with(".newmap") || name.ends_with(".newbits") {
                     // From before a crash. New ones can't be this old.
                     if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(600))) {
                         let _ = fs::remove_file(f.path());
@@ -384,15 +470,58 @@ impl Cache {
         Ok(())
     }
 
+    /// Where a file of a home folder is kept. The ID stands for its contents at one time.
+    pub fn copy(&self, id: Hash, size: u64) -> Result<Arc<Copy>> {
+        let mut copies = self.copies.lock().unwrap();
+        if let Some(c) = copies.get(&id).and_then(Weak::upgrade) {
+            return Ok(c);
+        }
+        let c = Arc::new(Copy::open(self.path(&id), size)?);
+        copies.retain(|_, c| c.strong_count() > 0);
+        copies.insert(id, Arc::downgrade(&c));
+        Ok(c)
+    }
+
+    /// Keeps a part of a file, if there is room.
+    pub fn keep(&self, c: &Copy, at: u64, data: &[u8]) {
+        if self.left.load(Ordering::Relaxed) < data.len() as i64 {
+            let mut looked = self.looked.lock().unwrap();
+            if looked.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+                return;
+            }
+            *looked = Some(Instant::now());
+            drop(looked);
+            // A tenth more than it has to, or it would look all the time.
+            if let Err(e) = self.make_room(&HashSet::new(), 10) {
+                tracing::warn!("cache: {e:#}");
+            }
+            if self.left.load(Ordering::Relaxed) < data.len() as i64 {
+                return;
+            }
+        }
+        self.left.fetch_sub(data.len() as i64, Ordering::Relaxed);
+        if let Err(e) = c.put(at, data) {
+            tracing::warn!("cache: {e:#}");
+            self.left.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Makes the cache fit again.
     pub fn trim(&self, keep: &HashSet<Hash>) -> Result<()> {
+        self.make_room(keep, 0)
+    }
+
+    /// The same, with so many percent to spare if it is nearly full.
+    fn make_room(&self, keep: &HashSet<Hash>, spare: u64) -> Result<()> {
         let s = rustix::fs::statvfs(&self.dir)?;
         let (free, total) = (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize);
         let mut used = self.evict(u64::MAX, keep)?;
         let limit = self.room.limit(used, free, total);
-        if used > limit {
-            used = self.evict(limit, keep)?;
+        let goal = limit - limit / 100 * spare;
+        if used > goal {
+            used = self.evict(goal, keep)?;
         }
+        self.left.store(limit as i64 - used as i64, Ordering::Relaxed);
         self.used.store(used, Ordering::Relaxed);
         self.free.store(free, Ordering::Relaxed);
         Ok(())
@@ -407,7 +536,7 @@ impl Cache {
                 if let Some(id) = Hash::parse(&format!("{}{name}", d.file_name().to_string_lossy())) {
                     let m = f.metadata()?;
                     // What it takes on disk, not how long it will be.
-                    all.push((m.modified()?, std::os::unix::fs::MetadataExt::blocks(&m) * 512, id));
+                    all.push((m.modified()?, m.blocks() * 512, id));
                 }
             }
         }
@@ -419,11 +548,12 @@ impl Cache {
                 break;
             }
             let open = self.open.lock().unwrap();
-            if keep.contains(&id) || open.get(&id).is_some_and(|b| b.strong_count() > 0) {
+            let copies = self.copies.lock().unwrap();
+            if keep.contains(&id) || open.get(&id).is_some_and(|b| b.strong_count() > 0) || copies.get(&id).is_some_and(|c| c.strong_count() > 0) {
                 continue;
             }
             let p = self.path(&id);
-            let _ = (fs::remove_file(p.with_extension("map")), fs::remove_file(&p));
+            let _ = (fs::remove_file(p.with_extension("map")), fs::remove_file(p.with_extension("bits")), fs::remove_file(&p));
             total -= size;
             gone.insert(id);
         }
@@ -444,6 +574,24 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_know_what_they_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("x");
+        let size = 2 * BLOCK + 5;
+        let c = Copy::open(at.clone(), size).unwrap();
+        assert!(c.read(0, 1).is_none() && c.read(size, 9).unwrap().is_empty());
+        c.put(BLOCK, &vec![7; BLOCK as usize + 5]).unwrap();
+        assert!(c.put(1, &[1]).is_err() && c.read(BLOCK - 1, 2).is_none());
+        drop(c);
+        let c = Copy::open(at.clone(), size).unwrap();
+        assert_eq!(c.read(size - 6, 100).unwrap(), [7; 6]);
+        drop(c);
+        // The note alone promises nothing.
+        fs::rename(&at, dir.path().join("y")).unwrap();
+        assert!(Copy::open(at, size).unwrap().read(BLOCK, 1).is_none());
+    }
 
     #[test]
     fn a_drive_never_fills_up() {

@@ -16,3 +16,4 @@ own, only limited what they could run.
   the kernel of the PC, so it would have to come from there.
 - Files that not everyone may read, such as `/etc/shadow`, are never sent.
 - Apps aren't locked in as they were with Flatpak. They can do what their login can, like on any PC.
+- `paru` is there for the AUR, because without a helper that takes many steps. It is built from the AUR itself.

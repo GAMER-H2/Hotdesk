@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-client"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "dmfl-scene",
@@ -805,6 +805,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -812,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-recovery"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "dmfl-sdk",
@@ -827,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-rig"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "porthole-ipc",
@@ -839,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -863,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-store"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "fastcdc",
@@ -875,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-terminal"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "dmfl-sdk",

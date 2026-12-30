@@ -162,6 +162,7 @@ async fn run() -> Result<()> {
     };
     let ctx = Arc::new(run::Ctx {
         cache: cache::Cache::open(&cfg.programs.join("programs"), link.clone(), room)?,
+        drive,
         link: link.clone(),
         data: cfg.data.clone(),
         programs: cfg.programs.clone(),

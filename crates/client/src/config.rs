@@ -13,7 +13,7 @@ fn storage(s: &str) -> Storage {
 #[derive(Clone)]
 pub struct Config {
     pub data: PathBuf,
-    /// Programs are kept in here. The user's own data never is.
+    /// Programs and games are kept in here. The user's other data never is.
     pub programs: PathBuf,
     /// Where that is, if this PC has a choice.
     pub storage: Option<Storage>,

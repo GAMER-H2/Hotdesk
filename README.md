@@ -71,8 +71,12 @@ can put programs on the drive instead, which saves memory:
 | On the drive until you log out | gone after logging out |
 | Keep on the drive | there at the next login, so apps open faster |
 
-A tenth of the drive, and at least 5 GB, always stays free. On a fuller drive nothing is kept. Your
-home folder stays on the server. The programs on the drive aren't encrypted.
+With the last two, games in your home folder count as programs: those of Steam, Prism Launcher and
+Bottles, and all in `~/Games`. The PC keeps what it has read of their larger files. The rest of
+your home folder stays on the server.
+
+A tenth of the drive, and at least 5 GB, always stays free. On a fuller drive nothing is kept.
+Nothing on it is encrypted.
 
 ## The server is your system
 
@@ -87,11 +91,13 @@ system is the container. It can't change the computer that Docker runs on.
   a moment later:
 
 ```
-sudo pacman -Syu gimp
+sudo pacman -Syu gimp     # from Arch
+paru visual studio code   # look for it in the AUR too, and choose
 ```
 
 Firefox and SuperTuxKart are there from the start. Everything you install or change stays when the
-container is rebuilt. That also means a rebuild doesn't update it, so run `sudo pacman -Syu` now and then.
+container is rebuilt. That also means a rebuild doesn't update it, so run `paru` now and then, which
+updates everything.
 
 There is one desktop, which everyone shares. A window works with the rights of the login that opened
 it: others see that it is there, but only that login and those with `sudo` can use it.
@@ -101,7 +107,7 @@ it: others see that it is there, but only that login and those with `sudo` can u
 | To | Do this |
 | --- | --- |
 | Open the launcher | Super, or the button at the bottom left |
-| Install an app | `sudo pacman -Syu NAME` in a terminal |
+| Install an app | `paru NAME` in a terminal |
 | Run a graphical program from a terminal | `hotdesk run NAME` |
 | See the desktop of another PC | Click its name at the bottom right, or Super + ← → |
 | Add or rename a space | **+**, or double-click its name |
