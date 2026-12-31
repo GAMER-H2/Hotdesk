@@ -138,6 +138,42 @@ fn many_files_can_be_opened_at_once() {
     within("every file", 60, || (read(s.home().join("finished")) == "done\n").then_some(()));
 }
 
+/// Steam goes on without a window when its own is closed, and shows it again when it is started once more.
+#[test]
+fn an_app_without_a_window_is_started_again_where_it_is() {
+    install(Some("#!/bin/sh\necho \"$1\" >> asked\n[ -e /tmp/here ] && exec foot -T Second sh\ntouch /tmp/here\nfoot -T First sh\nsleep 100\n"));
+    let entry = |id: &str, name: &str, what: &str| {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/opt/rig/begin {what}\n");
+        std::fs::write(format!("/usr/local/share/applications/{id}.desktop"), text).unwrap();
+    };
+    entry("rig", "Shell", "%U");
+    entry("rig-game", "Race", "rig://game/it's");
+    let dir = folder();
+    let s = Server::new(dir.path());
+    let mut a = Pc::new(&s, "Desk PC", (1280, 720));
+    a.live();
+    let asked = || read(s.home().join("asked"));
+    a.launch("shell");
+    let (_, r) = a.wait_window("First");
+    pause(600);
+    a.click(r.x + 100.0, r.y + 100.0);
+    a.text("exit\n");
+    until("the window to go", || a.window("First").is_none().then_some(()));
+    pause(300);
+    a.launch("shell");
+    let (_, r) = a.wait_window("Second");
+    assert_eq!(asked(), "\n\n");
+    pause(600);
+    a.click(r.x + 100.0, r.y + 100.0);
+    a.text("exit\n");
+    until("that window to go", || a.window("Second").is_none().then_some(()));
+    // What stands for something in the app opens there, too.
+    a.launch("race");
+    a.wait_window("Second");
+    assert_eq!(asked(), "\n\nrig://game/it's\n");
+    std::fs::remove_file("/usr/local/share/applications/rig-game.desktop").unwrap();
+}
+
 /// Programs from before Wayland get an X server of their own.
 #[test]
 fn an_x11_app_runs() {
@@ -197,9 +233,10 @@ fn games_stay_on_the_drive_if_they_may() {
     let s = Server::new(dir.path());
     let (game, letter) = (s.home().join("Games/big"), s.home().join("Documents/big"));
     let script = format!(
-        "for f in {} {}; do mkdir -p $(dirname $f); (echo start-$(basename $(dirname $f)); head -c 3000000 /dev/zero | tr '\\0' x) > $f; done; chown -R rig-alex: {}",
+        "for f in {} {}; do mkdir -p $(dirname $f); (echo start-$(basename $(dirname $f)); head -c 3000000 /dev/zero | tr '\\0' x) > $f; done; (head -c 9000000 /dev/zero; echo the-far-end) > {}; chown -R rig-alex: {}",
         game.display(),
         letter.display(),
+        s.home().join("Games/far").display(),
         s.home().display()
     );
     assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
@@ -225,6 +262,11 @@ fn games_stay_on_the_drive_if_they_may() {
     assert_eq!(done("one").trim(), "6000028");
     let copy = until("the game on the drive", || has("start-Games").pop());
     assert_eq!(has("start-Documents").len(), 0, "a letter isn't a game");
+    // What an app has open for a while is fetched to its end, though it has only read the start.
+    assert_eq!(has("the-far-end").len(), 0);
+    std::fs::write(s.home().join("hold.py"), "import time\nf = open('Games/far', 'rb')\nf.read(9)\ntime.sleep(30)\n").unwrap();
+    a.text("python3 hold.py\n");
+    within("the rest of the file", 15, || has("the-far-end").pop());
     pause(1500);
     a.leave();
 

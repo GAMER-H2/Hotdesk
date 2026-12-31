@@ -9,7 +9,10 @@ use std::{
         unix::{fs::PermissionsExt, net::UnixListener},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,7 +21,8 @@ use hotdesk_store::{Kind, Manifest, Piece};
 use lift::{Class, Hash, Request, Response, RunId, StartApp, link::Link, net};
 use rustix::io::{FdFlags, fcntl_setfd};
 use tokio::{
-    process::{Child, Command},
+    io::AsyncWriteExt,
+    process::{Child, ChildStdin, Command},
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 
@@ -45,6 +49,8 @@ pub struct Ctx {
     /// Gone at the next start.
     pub run: PathBuf,
     pub user: Option<u32>,
+    /// Whether the server can reserve room for files.
+    pub reserves: AtomicBool,
     /// Folder with the sockets of the sound services.
     pub sound: Option<PathBuf>,
     /// Where the ID of the server is.
@@ -65,6 +71,8 @@ pub enum Tell {
 }
 
 pub enum Order {
+    /// Start this too, where the app is.
+    Again(Vec<String>),
     Stop,
     /// The same, without time for questions.
     Quit,
@@ -188,16 +196,21 @@ async fn whole(ctx: &Arc<Ctx>, s: &StartApp, procs: &Arc<Procs>, mut orders: Unb
         wait_for(&wayland, 200).await.context("Porthole gave it no window server")?;
         anyhow::Ok((cache, wayland, at, files, known))
     };
+    let stopped = async {
+        // Whatever is to be started beside it can't be yet.
+        while let Some(Order::Again(_)) = orders.recv().await {}
+    };
     let (cache, wayland, at, files, known) = tokio::select! {
         r = ready => r?,
         // The server may take long, and until there is a program, nothing has to be asked.
-        _ = orders.recv() => return Ok(()),
+        _ = stopped => return Ok(()),
     };
     let here = (ctx.user.unwrap_or(rustix::process::getuid().as_raw()), ctx.user.unwrap_or(rustix::process::getgid().as_raw()));
     let home_at = ctx.run.join(format!("home-{}", s.run));
     let server = fs::read(&ctx.pin).map_or(Hash([0; 32]), |b| Hash::of(&b));
     let drive = ctx.drive.then(|| (ctx.cache.clone(), server));
-    let home = Home::mount(ctx.link.clone(), s.run, &s.login, &home_at, here, drive, tokio::runtime::Handle::current())?;
+    let reserves = ctx.reserves.load(Ordering::Relaxed);
+    let home = Home::mount(ctx.link.clone(), s.run, &s.login, &home_at, here, drive, reserves, tokio::runtime::Handle::current())?;
     let trace = files.trace();
     let r = async {
         let x11 = X11::listen(ctx, &wayland).inspect_err(|e| tracing::warn!("no X11 for {}: {e:#}", s.app)).ok();
@@ -212,6 +225,7 @@ async fn whole(ctx: &Arc<Ctx>, s: &StartApp, procs: &Arc<Procs>, mut orders: Unb
             sound: ctx.sound.as_deref(),
             machine: server,
             user: ctx.user,
+            drive: ctx.drive.then(|| ctx.programs.join("cache").join(&s.login.name)),
         };
         let child = sandbox::start(p, procs).await?;
         tracing::info!("{} started after {:?}", s.app, begun.elapsed());
@@ -253,7 +267,7 @@ enum End {
     Killed,
 }
 
-async fn watch(ctx: &Arc<Ctx>, s: &StartApp, mut child: Child, procs: &Arc<Procs>, home: &Home, orders: &mut UnboundedReceiver<Order>, sent: impl Future<Output = ()>) -> Result<End> {
+async fn watch(ctx: &Arc<Ctx>, s: &StartApp, (mut child, mut more): (Child, ChildStdin), procs: &Arc<Procs>, home: &Home, orders: &mut UnboundedReceiver<Order>, sent: impl Future<Output = ()>) -> Result<End> {
     let mut last = Tail::of(child.stderr.take(), s.app.clone());
     let mut stopping: Option<(Instant, u8)> = None;
     let mut sent = std::pin::pin!(futures_util::FutureExt::fuse(sent));
@@ -275,6 +289,13 @@ async fn watch(ctx: &Arc<Ctx>, s: &StartApp, mut child: Child, procs: &Arc<Procs
                     stopping = Some((Instant::now(), 0));
                 }
                 Some(Order::Stop) => {}
+                Some(Order::Again(command)) => {
+                    if let Some(l) = sandbox::line(&command)
+                        && let Err(e) = more.write_all(l.as_bytes()).await
+                    {
+                        tracing::warn!("{}: {e}", s.app);
+                    }
+                }
                 Some(Order::Quit) => {
                     procs.ask();
                     stopping = Some((Instant::now(), 2));

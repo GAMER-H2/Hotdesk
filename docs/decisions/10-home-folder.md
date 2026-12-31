@@ -21,4 +21,6 @@ may what was read of them.
 - While a file is open, the PC asks at most once a second whether it is still the same, as the kernel does for its own copy.
 - A part is only kept if the file is the same after reading it, and hasn't changed for 40 seconds. The kernel can take 35 to notice
   what a program writes through a mapping.
+- A file that is open for more than 5 seconds is fetched to its end, slowly enough that the game doesn't wait for it.
+- Room for a file can be reserved, so a full drive is noticed before a long download and not after it.
 - Writing always goes to the server.

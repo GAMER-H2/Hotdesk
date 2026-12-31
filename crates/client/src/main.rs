@@ -168,6 +168,7 @@ async fn run() -> Result<()> {
         programs: cfg.programs.clone(),
         run: cfg.run.clone(),
         user: cfg.user,
+        reserves: false.into(),
         sound: sound::folder().filter(|_| cfg.user.is_none()),
         pin: cfg.pin(),
         mounts: Mutex::default(),

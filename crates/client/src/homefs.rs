@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -40,12 +40,28 @@ const BYTES: usize = 1 << 20;
 const NOBODY: u32 = 65534;
 const ROOT: u64 = 1;
 /// Where games are. Nothing else of a home folder is ever on the drive, because it may be private.
-const GAMES: [&str; 4] = ["Games/", ".local/share/Steam/steamapps/", ".local/share/PrismLauncher/", ".local/share/bottles/"];
+const GAMES: [&str; 10] = [
+    "Games/",
+    ".local/share/Steam/steamapps/",
+    ".local/share/PrismLauncher/",
+    ".local/share/bottles/",
+    // Steam brings its own programs, too.
+    ".local/share/Steam/steamui/",
+    ".local/share/Steam/ubuntu12_32/",
+    ".local/share/Steam/ubuntu12_64/",
+    ".local/share/Steam/steamrt32/",
+    ".local/share/Steam/steamrt64/",
+    ".local/share/Steam/compatibilitytools.d/",
+];
 /// Smaller files aren't worth it, and may hold a password.
 const LARGE: u64 = 128 << 10;
 /// Files that changed later than this may do so again without a new time, as the server's kernel takes up to 35 seconds
 /// to notice what is written through a mapping.
 const QUIET: Duration = Duration::from_secs(40);
+/// A file that is open for longer than this is likely needed again, so all of it is fetched.
+const LONG: Duration = Duration::from_secs(5);
+/// Most of that which is fetched at once.
+const FILL: u64 = 1 << 20;
 
 type Res<T> = Result<T, Errno>;
 /// The contents of a file at some time.
@@ -210,6 +226,15 @@ struct Kept {
     checked: Mutex<Option<Instant>>,
 }
 
+/// Says at the end that nobody fills a copy any more.
+struct Filling<'a>(&'a AtomicBool);
+
+impl Drop for Filling<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 fn same(a: &Stat, b: &Stat) -> bool {
     (version(a), a.ctime) == (version(b), b.ctime)
 }
@@ -233,6 +258,12 @@ struct Shared {
     tree: Mutex<Tree>,
     files: Mutex<HashMap<u64, File>>,
     drive: Option<Drive>,
+    /// Held by whoever gets the rest of a file, one after another.
+    filling: Slow<()>,
+    /// Reads that the app waits for.
+    waiting: AtomicUsize,
+    /// Whether the server can reserve room for files.
+    reserves: bool,
     kept: Mutex<HashMap<u64, Arc<Kept>>>,
     dirs: Mutex<HashMap<u64, Arc<Vec<(Name, Stat)>>>>,
     /// By file, as several that are open can be the same one.
@@ -278,7 +309,7 @@ fn kind(mode: u32) -> FileType {
 
 /// Requests that must not be done twice, should the connection break before the answer.
 fn once(a: &Ask) -> bool {
-    matches!(a, Ask::Write { .. } | Ask::MakeDir { .. } | Ask::MakeNode { .. } | Ask::MakeLink { .. } | Ask::HardLink { .. } | Ask::Remove { .. } | Ask::Rename { .. })
+    matches!(a, Ask::Write { .. } | Ask::MakeDir { .. } | Ask::MakeNode { .. } | Ask::MakeLink { .. } | Ask::HardLink { .. } | Ask::Remove { .. } | Ask::Rename { .. } | Ask::Reserve { .. })
 }
 
 impl Shared {
@@ -318,6 +349,10 @@ impl Shared {
     /// Asks about an open file. A server that was restarted has it open no more, but the file is still there.
     async fn ask_file(&self, file: u64, what: Ask) -> Res<Response> {
         let class = if matches!(what, Ask::Write { .. }) { Class::Data } else { Class::Blocking };
+        self.ask_as(file, what, class).await
+    }
+
+    async fn ask_as(&self, file: u64, what: Ask, class: Class) -> Res<Response> {
         let r = self.request(what);
         match self.send(&r, class).await {
             Err(None) => {}
@@ -560,7 +595,7 @@ impl Shared {
     }
 
     /// Returns also whether what the kernel has of this file is still right.
-    async fn open(&self, ino: u64, flags: OFlags) -> Res<(u64, bool)> {
+    async fn open(self: &Arc<Self>, ino: u64, flags: OFlags) -> Res<(u64, bool)> {
         self.drain(ino).await;
         let (path, there) = {
             let t = self.tree.lock().unwrap();
@@ -582,7 +617,11 @@ impl Shared {
         {
             let id = Hash::of(&postcard::to_stdvec(&("home", server, s.ino, s.size, s.mtime, s.ctime)).expect("always encodes"));
             match cache.copy(id, s.size) {
-                Ok(copy) => drop(self.kept.lock().unwrap().insert(file, Arc::new(Kept { copy, then: s, checked: Mutex::new(Some(Instant::now())) }))),
+                Ok(copy) => {
+                    let k = Arc::new(Kept { copy, then: s, checked: Mutex::new(Some(Instant::now())) });
+                    self.kept.lock().unwrap().insert(file, k.clone());
+                    tokio::spawn(self.clone().fill(file, k));
+                }
                 Err(e) => tracing::warn!("cache: {e:#}"),
             }
         }
@@ -630,7 +669,40 @@ impl Shared {
     }
 
     async fn fetch(&self, file: u64, at: u64, len: u32) -> Res<Vec<u8>> {
-        if let Response::Blob(b) = self.ask_file(file, Ask::Read { file, at, len }).await? { Ok(b) } else { Err(Errno::EIO) }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let r = self.ask_file(file, Ask::Read { file, at, len }).await;
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        if let Response::Blob(b) = r? { Ok(b) } else { Err(Errno::EIO) }
+    }
+
+    /// Gets the rest of a file while the app has it open, so that it waits for the network less and less.
+    async fn fill(self: Arc<Self>, file: u64, k: Arc<Kept>) {
+        tokio::time::sleep(LONG).await;
+        let open = || self.kept.lock().unwrap().contains_key(&file) && !*self.over.borrow();
+        if !open() || k.copy.gap(0, BLOCK).is_none() || k.copy.filling.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let _done = Filling(&k.copy.filling);
+        let _turn = self.filling.lock().await;
+        let Some((cache, _)) = self.drive.clone() else { return };
+        let mut from = 0;
+        while let Some((at, len)) = k.copy.gap(from, FILL) {
+            while open() && self.waiting.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if !open() {
+                return;
+            }
+            let Ok(Response::Blob(data)) = self.ask_as(file, Ask::Read { file, at, len: len as u32 }, Class::Background).await else { return };
+            if data.len() as u64 != len || !matches!(self.check(file, &k).await, Ok(true)) {
+                return;
+            }
+            let (cache, k) = (cache.clone(), k.clone());
+            if !tokio::task::spawn_blocking(move || cache.keep(&k.copy, at, &data)).await.unwrap_or(false) {
+                return;
+            }
+            from = at + len;
+        }
     }
 
     /// Whether the file is still the one that was copied. Asks as often as the kernel does for its own copy.
@@ -670,6 +742,20 @@ impl Shared {
             });
         }
         Ok(part)
+    }
+
+    /// Takes room for a part of a file, or frees it.
+    async fn reserve(&self, ino: u64, file: u64, flags: u32, at: u64, len: u64) -> Res<()> {
+        if !self.reserves {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.drain(ino).await;
+        self.ask_file(file, Ask::Reserve { file, flags, at, len }).await?;
+        // Its size and times may be others now, and there is no telling who did that.
+        if let Some(n) = self.tree.lock().unwrap().nodes.get_mut(&ino) {
+            n.known = None;
+        }
+        Ok(())
     }
 
     async fn list(&self, ino: u64, dir: u64) -> Res<Arc<Vec<(Name, Stat)>>> {
@@ -839,6 +925,10 @@ impl Filesystem for Fs {
         );
     }
 
+    fn fallocate(&self, _: &Request_, ino: INodeNo, file: FileHandle, at: u64, len: u64, mode: FallocateFlags, reply: ReplyEmpty) {
+        go!(self, reply, |s| s.reserve(ino.0, file.0, mode.bits() as u32, at, len).await, |_| reply.ok());
+    }
+
     fn release(&self, _: &Request_, _: INodeNo, file: FileHandle, _: OpenFlags, _: Option<LockOwner>, _: bool, reply: ReplyEmpty) {
         go!(self, reply, |s| Ok(s.release(file.0).await), |_| reply.ok());
     }
@@ -939,7 +1029,7 @@ pub struct Home {
 
 impl Home {
     /// Shows the home folder of this run. Everything in it belongs to `here`, if it belongs to the login there.
-    pub fn mount(link: Link, run: RunId, login: &Login, at: &Path, here: (u32, u32), drive: Option<Drive>, rt: Handle) -> Result<Self> {
+    pub fn mount(link: Link, run: RunId, login: &Login, at: &Path, here: (u32, u32), drive: Option<Drive>, reserves: bool, rt: Handle) -> Result<Self> {
         let shared = Arc::new(Shared {
             link,
             run,
@@ -948,6 +1038,9 @@ impl Home {
             tree: Mutex::new(Tree::new()),
             files: Mutex::default(),
             drive,
+            filling: Slow::default(),
+            waiting: 0.into(),
+            reserves,
             kept: Mutex::default(),
             dirs: Mutex::default(),
             pending: Mutex::default(),

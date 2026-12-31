@@ -8,7 +8,7 @@ RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon p
  && rm -rf /var/cache/pacman/pkg/*
 ENV CARGO_TARGET_DIR=/target CARGO_PROFILE_RELEASE_DEBUG=0
 # Exact versions, so an update of them is never missed because of Docker's cache.
-ARG PORTHOLE=34d0f4fbe9358747a066351aae11ac668661d6ab
+ARG PORTHOLE=2e9e30b3f73b7962d033a9044b9a23db6d145cdc
 ARG DMFL=d1a2f1c311ef36f6c6eb268b0334c5507760f7c9
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --rev $PORTHOLE porthole
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --rev $DMFL dmfl-ui-host
@@ -32,10 +32,12 @@ RUN su build -c 'cd && git clone -q --depth 1 https://aur.archlinux.org/paru.git
 # ---- The server: an ordinary Arch system, with the apps for all PCs ----
 FROM archlinux:base-devel AS server
 # The image leaves out manuals and translations, which people may want here.
-RUN sed -i '/^NoExtract/d' /etc/pacman.conf \
+# Steam needs 32-bit libraries, and its games look for this language.
+RUN sed -i '/^NoExtract/d' /etc/pacman.conf && printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf \
+ && echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen \
  && pacman -Syu --noconfirm glibc sudo git less nano man-db bash-completion dbus xdg-utils firefox supertuxkart \
       mesa vulkan-radeon vulkan-intel libpulse pulseaudio-alsa noto-fonts noto-fonts-emoji adwaita-cursors \
- && rm -rf /var/cache/pacman/pkg/*
+ && locale-gen && rm -rf /var/cache/pacman/pkg/*
 COPY --from=paru /out /tmp/paru
 # With the best results last, where they are next to the question.
 RUN pacman -U --noconfirm /tmp/paru/*.pkg.tar.zst && rm -r /tmp/paru && sed -i 's/^#BottomUp$/BottomUp/' /etc/paru.conf && grep -qx BottomUp /etc/paru.conf

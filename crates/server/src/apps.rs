@@ -1,7 +1,7 @@
 //! The apps in the launcher: whatever has a desktop entry, however it got here.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -211,6 +211,18 @@ impl Apps {
         self.all.lock().unwrap().get(id).cloned()
     }
 
+    /// Entries that only ask another app for something, as those that Steam makes for its games: that app, and what they ask.
+    pub fn links(&self) -> HashMap<String, (String, String)> {
+        let all = self.all.lock().unwrap();
+        let program = |c: &str| c.rsplit('/').next().unwrap_or(c).to_string();
+        let whole = all.iter().filter(|(id, p)| owner(id).is_none() && p.command.len() == 2 && p.command[1] == "%f").map(|(id, p)| (program(&p.command[0]), id)).collect::<HashMap<_, _>>();
+        let link = |(id, p): (&String, &Program)| match &p.command[..] {
+            [c, what] if what.contains("://") => Some((id.clone(), (whole.get(&program(c))?.to_string(), what.clone()))),
+            _ => None,
+        };
+        all.iter().filter_map(link).collect()
+    }
+
     pub fn icon(&self, h: &Hash) -> Option<Vec<u8>> {
         self.icons.lock().unwrap().get(h).cloned()
     }
@@ -228,6 +240,14 @@ assert_eq!(command(r#"sh -c "echo \"a  b\" \\$HOME 100%%" --icon %i"#), ["sh", "
         let p = Program { command: command("app --open %U --now"), ..Default::default() };
         assert_eq!(p.command(Some("/a b")), ["app", "--open", "/a b", "--now"]);
         assert_eq!(p.command(None), ["app", "--open", "--now"]);
+    }
+
+    #[test]
+    fn games_belong_to_their_launcher() {
+        let p = |c: &str| Program { command: command(c), ..Default::default() };
+        let all = [("steam", "/usr/bin/steam %U"), ("kim/Race", "steam steam://rungameid/5"), ("kim/tool", "tool web://x"), ("other", "steam -x")];
+        let a = Apps { all: Mutex::new(all.map(|(id, c)| (id.to_string(), p(c))).into()), ..Apps::default() };
+        assert_eq!(a.links(), HashMap::from([("kim/Race".into(), ("steam".into(), "steam://rungameid/5".into()))]));
     }
 
     #[test]

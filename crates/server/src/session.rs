@@ -62,6 +62,8 @@ pub struct Server {
     pub devices: Mutex<BTreeMap<String, Device>>,
     /// Those that are here and have told what they have.
     pub pcs: Mutex<BTreeMap<ClientId, Known>>,
+    /// PCs that can start a command next to an app that runs there.
+    again: Mutex<HashSet<ClientId>>,
     pub natives: Natives,
     pub homes: Homes,
     pub system: System,
@@ -97,6 +99,7 @@ impl Server {
             links: Mutex::default(),
             devices: Mutex::new(devices),
             pcs: Mutex::default(),
+            again: Mutex::default(),
             natives,
             homes,
             system,
@@ -170,8 +173,9 @@ impl Server {
         let sizes = native.iter().map(|(a, s)| (a.id.clone(), *s)).collect();
         let mut apps: Vec<App> = native.into_iter().map(|a| a.0).chain(self.apps.list()).collect();
         apps.sort_by_key(|a| a.name.to_lowercase());
+        let links = self.apps.links();
         self.change(0, 0, |d| {
-            d.sizes = sizes;
+            (d.sizes, d.links) = (sizes, links);
             let mut c: Vec<Change> = d.state.apps.iter().filter(|a| !apps.iter().any(|b| b.id == a.id)).map(|a| Change::AppGone(a.id.clone())).collect();
             c.extend(apps.iter().filter(|a| !d.state.apps.contains(a)).cloned().map(Change::App));
             d.state.apps = apps;
@@ -257,6 +261,7 @@ impl Server {
             Effect::StartNative { instance, app, file } => self.start_native(instance, &app, file),
             Effect::StopNative { instance } => self.natives.stop(instance),
             Effect::Send { to, message } => self.send(to, message),
+            Effect::Again { to, run, file } => self.again(to, run, file),
             Effect::StartHosted { to, run } => {
                 let s = self.weak.clone();
                 // Something may have been installed just now, which takes a moment to read.
@@ -271,18 +276,29 @@ impl Server {
         }
     }
 
+    /// The command of an app and its folder. Documents are written as seen from the home folder.
+    fn command(&self, login: &Login, app: &str, file: Option<&str>) -> Option<(Vec<String>, Option<String>)> {
+        let p = self.apps.get(app)?;
+        let file = file.map(|f| if f.contains("://") { f.into() } else { Path::new(&login.home).join(f).to_string_lossy().into_owned() });
+        Some((p.command(file.as_deref()), p.folder))
+    }
+
+    fn again(&self, to: ClientId, run: RunId, file: Option<String>) {
+        let Some(o) = self.desk.lock().unwrap().runs.get(&run).map(|r| r.order.clone()) else { return };
+        if self.again.lock().unwrap().contains(&to)
+            && let Some((command, _)) = logins::find(&o.login).and_then(|l| self.command(&l, &o.app, file.as_deref()))
+        {
+            self.send(to, ToClient::Again { run, command });
+        }
+    }
+
     fn start_hosted(&self, to: ClientId, run: RunId) -> Result<()> {
         let get = || self.desk.lock().unwrap().runs.get(&run).cloned();
         let Some(r) = get() else { return Ok(()) };
         let login = logins::find(&r.order.login).context("Its login is gone.")?;
         let (command, folder) = match &r.order.typed {
             Some((c, f)) => (c.clone(), Some(f.clone())),
-            None => {
-                let p = self.apps.get(&r.order.app).context("It is not installed any more.")?;
-                // Paths of documents are written as seen from the home folder.
-                let file = r.order.file.as_ref().map(|f| Path::new(&login.home).join(f).to_string_lossy().into_owned());
-                (p.command(file.as_deref()), p.folder)
-            }
+            None => self.command(&login, &r.order.app, r.order.file.as_deref()).context("It is not installed any more.")?,
         };
         let _turn = self.starting.lock().unwrap();
         let system = self.system.now()?;
@@ -587,6 +603,9 @@ impl Server {
             let old = self.links.lock().unwrap().insert(me, (conn.clone(), out.clone()));
             // It tells again what it has.
             self.pcs.lock().unwrap().remove(&me);
+            let mut again = self.again.lock().unwrap();
+            if h.features.iter().any(|f| f == "again") { again.insert(me) } else { again.remove(&me) };
+            drop(again);
             if let Some((c, _)) = old {
                 c.close(3u32.into(), b"replaced");
             }

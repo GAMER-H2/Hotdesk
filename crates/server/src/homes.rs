@@ -14,7 +14,7 @@ use std::{
 
 use lift::{ClientId, Failure, HomeRequest, Login, Moment, Name, Part, Place, Response, Room, RunId, Stat, Time};
 use rustix::{
-    fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Timespec, Timestamps},
+    fs::{self, AtFlags, FallocateFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Timespec, Timestamps},
     io::Errno,
 };
 
@@ -176,6 +176,11 @@ impl Session {
                 return Ok(Response::Wrote { before, after: now()? });
             }
             HomeRequest::Sync { file } => return self.file(file)?.sync_all().map(|_| Response::Ok).map_err(io),
+            HomeRequest::Reserve { file, flags, at, len } => {
+                let allowed = FallocateFlags::KEEP_SIZE | FallocateFlags::PUNCH_HOLE | FallocateFlags::ZERO_RANGE;
+                let flags = FallocateFlags::from_bits(flags).filter(|f| allowed.contains(*f)).ok_or(os(Errno::OPNOTSUPP))?;
+                return fs::fallocate(&*self.file(file)?, flags, at, len).map(|_| Response::Ok).map_err(os);
+            }
             HomeRequest::Close { file } => {
                 self.files.lock().unwrap().remove(&file);
                 return Ok(Response::Ok);
@@ -265,7 +270,7 @@ impl Session {
                 let flags = RenameFlags::from_bits(flags).ok_or(os(Errno::INVAL))?;
                 fs::renameat_with(a, x, b, y, flags).map_err(os)?;
             }
-            HomeRequest::Read { .. } | HomeRequest::Write { .. } | HomeRequest::Sync { .. } | HomeRequest::Close { .. } => unreachable!("answered above"),
+            HomeRequest::Read { .. } | HomeRequest::Write { .. } | HomeRequest::Sync { .. } | HomeRequest::Reserve { .. } | HomeRequest::Close { .. } => unreachable!("answered above"),
         }
         Ok(Response::Ok)
     }
@@ -336,6 +341,10 @@ mod tests {
         let part = |at, d: &str| Part { at, data: d.into() };
         let Response::Wrote { before, after } = ask(3, HomeRequest::Write { file: 7, parts: vec![part(0, "hello"), part(4, "p me")] }) else { panic!() };
         assert_eq!((before.size, after.size), (0, 8));
+        let reserve = |flags: FallocateFlags| HomeRequest::Reserve { file: 7, flags: flags.bits(), at: 0, len: 1 << 20 };
+        assert!(matches!(ask(6, reserve(FallocateFlags::KEEP_SIZE)), Response::Ok));
+        assert!(matches!(ask(0, HomeRequest::Stat(Place::Open(7))), Response::Stat(s) if s.size == 8 && s.blocks >= 2048));
+        assert!(matches!(ask(7, reserve(FallocateFlags::COLLAPSE_RANGE)), Response::Error(_)));
         assert!(matches!(ask(4, HomeRequest::Remove { path: name("a"), dir: false }), Response::Ok));
         assert!(matches!(ask(4, HomeRequest::Remove { path: name("a"), dir: false }), Response::Ok));
         assert!(matches!(ask(5, HomeRequest::Remove { path: name("a"), dir: false }), Response::Error(Failure::Os(libc::ENOENT))));

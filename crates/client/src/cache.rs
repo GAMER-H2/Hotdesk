@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -169,6 +169,8 @@ pub struct Copy {
     path: PathBuf,
     have: Mutex<Bits>,
     unsaved: AtomicUsize,
+    /// Someone is getting the rest of it.
+    pub filling: AtomicBool,
 }
 
 /// Which blocks are there, in the file with this number. Were the file made anew, the note would be about another one.
@@ -188,7 +190,7 @@ impl Copy {
         file.set_len(size)?;
         // The oldest go first when there is no room.
         file.set_modified(std::time::SystemTime::now())?;
-        Ok(Self { size, file, path, have: Mutex::new(have), unsaved: 0.into() })
+        Ok(Self { size, file, path, have: Mutex::new(have), unsaved: 0.into(), filling: false.into() })
     }
 
     /// What is there of these bytes, if that is all of them.
@@ -206,6 +208,15 @@ impl Copy {
         let mut b = vec![0; (end - at) as usize];
         self.file.read_exact_at(&mut b, at).ok()?;
         Some(b)
+    }
+
+    /// The next part from here on that is missing, at most so long.
+    pub fn gap(&self, from: u64, most: u64) -> Option<(u64, u64)> {
+        let h = self.have.lock().unwrap();
+        let lacks = |i: &u64| h.bits[*i as usize / 64] >> (i % 64) & 1 == 0;
+        let first = (from / BLOCK..self.size.div_ceil(BLOCK)).find(lacks)?;
+        let last = (first..self.size.div_ceil(BLOCK).min(first + most / BLOCK)).take_while(lacks).last()?;
+        Some((first * BLOCK, ((last + 1) * BLOCK).min(self.size) - first * BLOCK))
     }
 
     /// Takes whole blocks, or the end of the file.
@@ -482,12 +493,12 @@ impl Cache {
         Ok(c)
     }
 
-    /// Keeps a part of a file, if there is room.
-    pub fn keep(&self, c: &Copy, at: u64, data: &[u8]) {
+    /// Keeps a part of a file. Says whether there was room.
+    pub fn keep(&self, c: &Copy, at: u64, data: &[u8]) -> bool {
         if self.left.load(Ordering::Relaxed) < data.len() as i64 {
             let mut looked = self.looked.lock().unwrap();
             if looked.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
-                return;
+                return false;
             }
             *looked = Some(Instant::now());
             drop(looked);
@@ -496,14 +507,16 @@ impl Cache {
                 tracing::warn!("cache: {e:#}");
             }
             if self.left.load(Ordering::Relaxed) < data.len() as i64 {
-                return;
+                return false;
             }
         }
         self.left.fetch_sub(data.len() as i64, Ordering::Relaxed);
         if let Err(e) = c.put(at, data) {
             tracing::warn!("cache: {e:#}");
             self.left.store(0, Ordering::Relaxed);
+            return false;
         }
+        true
     }
 
     /// Makes the cache fit again.
@@ -584,10 +597,13 @@ mod tests {
         assert!(c.read(0, 1).is_none() && c.read(size, 9).unwrap().is_empty());
         c.put(BLOCK, &vec![7; BLOCK as usize + 5]).unwrap();
         assert!(c.put(1, &[1]).is_err() && c.read(BLOCK - 1, 2).is_none());
+        assert_eq!((c.gap(0, 4 * BLOCK), c.gap(1, 4 * BLOCK), c.gap(BLOCK, BLOCK)), (Some((0, BLOCK)), Some((0, BLOCK)), None));
         drop(c);
         let c = Copy::open(at.clone(), size).unwrap();
         assert_eq!(c.read(size - 6, 100).unwrap(), [7; 6]);
         drop(c);
+        let c = Copy::open(dir.path().join("z"), size).unwrap();
+        assert_eq!((c.gap(0, 9 * BLOCK), c.gap(BLOCK, BLOCK), c.gap(2 * BLOCK, BLOCK)), (Some((0, size)), Some((BLOCK, BLOCK)), Some((2 * BLOCK, 5))));
         // The note alone promises nothing.
         fs::rename(&at, dir.path().join("y")).unwrap();
         assert!(Copy::open(at, size).unwrap().read(BLOCK, 1).is_none());

@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Uses files in the ways that programs do. Runs as an app, in the home folder of the server."""
-import errno, fcntl, mmap, os, socket, sqlite3, stat, sys, threading, time, traceback
+import ctypes, errno, fcntl, mmap, os, socket, sqlite3, stat, sys, threading, time, traceback
 
 os.makedirs("work")
 os.chdir("work")
@@ -204,10 +204,32 @@ def together():
     assert not bad, bad
 
 
+def room():
+    """Steam takes room for a whole game before it has any of it."""
+    with open("room", "w+b", buffering=0) as f:
+        f.write(b"start")
+        begun = time.time()
+        os.posix_fallocate(f.fileno(), 0, 200 << 20)
+        assert time.time() - begun < 2 and os.fstat(f.fileno()).st_size == 200 << 20
+        assert os.fstat(f.fileno()).st_blocks * 512 >= 200 << 20
+        f.seek(150 << 20)
+        f.write(b"later")
+        f.seek(0)
+        assert f.read(7) == b"start\0\0"
+        keep_size, punch_hole = 1, 2
+        call = ctypes.CDLL(None, use_errno=True).fallocate
+        assert call(f.fileno(), keep_size | punch_hole, ctypes.c_long(0), ctypes.c_long(100 << 20)) == 0
+        f.seek(0)
+        assert f.read(5) == bytes(5) and os.fstat(f.fileno()).st_blocks * 512 < 120 << 20
+        f.seek(150 << 20)
+        assert f.read(5) == b"later"
+    os.remove("room")
+
+
 # Seen only when it is complete.
 sys.stdout = sys.stderr = open("../result.new", "w")
 try:
-    for f in basics, names, rights, gone, memory, locks, database, big, together:
+    for f in basics, names, rights, gone, memory, locks, database, big, room, together:
         start = time.time()
         f()
         print(f"  {f.__name__}: {time.time() - start:.2f} s")

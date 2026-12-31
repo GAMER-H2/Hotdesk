@@ -289,6 +289,7 @@ impl Session {
             Event::Live(w) => {
                 tracing::info!("connected to {}", w.server);
                 self.more = w.features.iter().any(|f| f == "local");
+                self.ctx.reserves.store(w.features.iter().any(|f| f == "reserve"), std::sync::atomic::Ordering::Relaxed);
                 self.tells = w.features.iter().any(|f| f == "pc");
                 (self.me, self.desk) = (w.you, w.desk);
                 self.mine.clear();
@@ -353,6 +354,11 @@ impl Session {
                 }
                 self.runs.insert(id, run::start(self.ctx.clone(), s));
                 self.presence();
+            }
+            ToClient::Again { run, command } => {
+                if let Some(r) = self.runs.get(&run) {
+                    let _ = r.order.send(Order::Again(command));
+                }
             }
             ToClient::StopApp { run } => {
                 if let Some(r) = self.runs.get(&run) {

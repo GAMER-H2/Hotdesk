@@ -72,7 +72,8 @@ can put programs on the drive instead, which saves memory:
 | Keep on the drive | there at the next login, so apps open faster |
 
 With the last two, games in your home folder count as programs: those of Steam, Prism Launcher and
-Bottles, and all in `~/Games`. The PC keeps what it has read of their larger files. The rest of
+Bottles, and all in `~/Games`. The PC keeps what it has read of their larger files, and fetches the rest of
+a file while a game has it open. It also keeps the shaders made for its graphics card. The rest of
 your home folder stays on the server.
 
 A tenth of the drive, and at least 5 GB, always stays free. On a fuller drive nothing is kept.
@@ -101,6 +102,16 @@ updates everything.
 
 There is one desktop, which everyone shares. A window works with the rights of the login that opened
 it: others see that it is there, but only that login and those with `sudo` can use it.
+
+### Steam
+
+```
+sudo pacman -Syu steam lib32-vulkan-radeon lib32-vulkan-intel
+```
+
+Set **Settings > Storage** to **Keep on the drive** on each PC you play on, and log in again. Steam's first
+start takes some minutes, the first of them without a window. Games are installed once, on the server, and
+Steam has to stay open on a PC while it downloads them. Closing its window doesn't end it.
 
 ## Use
 
@@ -156,11 +167,13 @@ server up, logs, a shell, logging out and power.
 - **Measured** with two simulated PCs on one machine: a letter typed on one shows on the other
   after 6 ms, and dragging a window feels the same with 50 ms to the server as with none.
 - **Tried** on a real PC with CachyOS: YouTube in 4K at 60 frames, and SuperTuxKart in 1440p at
-  165, with no difference anyone could feel. Steam and other games haven't been tried.
+  165, with no difference anyone could feel.
+- **Steam** reaches its login window, and Proton runs a small Direct3D 12 program in full screen, on a
+  simulated PC with an Intel graphics card. A real game hasn't been tried yet.
 - **Only x86-64 PCs with AMD or Intel graphics.** For NVIDIA there is no driver yet.
-- **Missing:** Steam and Proton, a desktop across several screens, Bluetooth, screen sharing,
+- **Missing:** a desktop across several screens, Bluetooth, screen sharing,
   starting PCs over the network, and encryption of programs on a PC's drive.
-- Large games only fit with programs on the drive, and none has been tried yet.
+- Large games only fit with programs on the drive.
 - Logins protect files from each other on the server, but `sudo` can do anything there, and a PC can do
   whatever its login can. So only let PCs in that you trust.
 - Apps on a PC see the programs, the settings in `/etc` and your home folder. They don't see the rest

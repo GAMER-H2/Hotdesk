@@ -12,10 +12,17 @@ use std::{
 use anyhow::{Context, Result};
 use lift::{Hash, StartApp};
 use rustix::process::{Pid, Signal, kill_process};
-use tokio::{io::AsyncWriteExt, process::Child};
+use tokio::{io::AsyncWriteExt, process::{Child, ChildStdin}};
 
+/// Runs an app, and beside it whatever else is to be started where it is, one command per line. That part belongs to
+/// nobody, so the app doesn't see a child that it never had.
+const BESIDE: &str = r#"(while IFS= read -r c; do eval "$c" & done <&3 3<&- &); exec "$@" 3<&-"#;
 /// Where all files of the server are, inside.
 const SYSTEM: &str = "/run/system";
+/// What games would otherwise do again and again, in `~/.cache`: the copy that Steam's container makes of its system
+/// whenever a game starts, and what shaders became for this graphics card. In the home folder, the copy would take
+/// thousands of hard links over the network, which also make each file look changed.
+const KEPT: [&str; 4] = ["pressure-vessel", "mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders"];
 /// These are about this PC.
 const OURS: [&str; 6] = ["resolv.conf", "hosts", "hostname", "localtime", "machine-id", "mtab"];
 
@@ -36,6 +43,8 @@ pub struct Places<'a> {
     pub machine: Hash,
     /// The user that apps run as, if this program is root.
     pub user: Option<u32>,
+    /// Where on the drive of this PC to keep [`KEPT`], if it may be used.
+    pub drive: Option<PathBuf>,
 }
 
 pub fn give(at: &Path, user: Option<u32>) -> Result<()> {
@@ -45,7 +54,8 @@ pub fn give(at: &Path, user: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-pub async fn start(p: Places<'_>, procs: &Procs) -> Result<Child> {
+/// Returns also where to write what else to start.
+pub async fn start(p: Places<'_>, procs: &Procs) -> Result<(Child, ChildStdin)> {
     let login = &p.start.login;
     let (uid, home) = (login.uid, &login.home);
     let mut a: Vec<String> = vec![];
@@ -103,6 +113,19 @@ pub async fn start(p: Places<'_>, procs: &Procs) -> Result<Child> {
         // There is no way to mount something inside.
         ("APPIMAGE_EXTRACT_AND_RUN", "1".into()),
     ];
+    if let Some(d) = &p.drive {
+        for name in KEPT {
+            let at = d.join(name);
+            for f in [&at, &p.cache.join(name)] {
+                fs::create_dir_all(f)?;
+                give(f, p.user)?;
+            }
+            fs::set_permissions(d, PermissionsExt::from_mode(0o700))?;
+            give(d, p.user)?;
+            arg!("--bind", path(&at), format!("{home}/.cache/{name}"));
+        }
+        env.push(("PRESSURE_VESSEL_VARIABLE_DIR", format!("{home}/.cache/{}", KEPT[0])));
+    }
     if let Some(n) = p.x11 {
         arg!("--ro-bind", format!("/tmp/.X11-unix/X{n}"), format!("/tmp/.X11-unix/X{n}"));
         env.push(("DISPLAY", format!(":{n}")));
@@ -125,19 +148,27 @@ pub async fn start(p: Places<'_>, procs: &Procs) -> Result<Child> {
     if p.system.join("usr/bin/dbus-run-session").exists() {
         arg!("dbus-run-session", "--");
     }
+    arg!("sh", "-c", BESIDE, "sh");
     a.extend(p.start.command.iter().cloned());
 
     // Old programs can't handle more open files than this, see `man 2 select`.
     // Waits for a line, so it is in its group before it can start anything.
     let mut c = tokio::process::Command::new("/bin/sh");
-    c.args(["-c", "ulimit -Sn 1024 2>/dev/null; read _ && exec \"$0\" \"$@\" </dev/null"]).args(&a).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    c.args(["-c", "ulimit -Sn 1024 2>/dev/null; read _ && exec \"$0\" \"$@\" 3<&0 </dev/null"]).args(&a).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(u) = p.user {
         c.uid(u).gid(u);
     }
     let mut child = c.spawn().context("starting bwrap")?;
     procs.begin(child.id().context("it ended at once")?);
-    child.stdin.take().context("no input")?.write_all(b"\n").await?;
-    Ok(child)
+    let mut more = child.stdin.take().context("no input")?;
+    more.write_all(b"\n").await?;
+    Ok((child, more))
+}
+
+/// A line for [`BESIDE`], if it can be one.
+pub fn line(command: &[String]) -> Option<String> {
+    let words: Vec<_> = command.iter().map(|w| format!("'{}'", w.replace('\'', r"'\''"))).collect();
+    (!command.is_empty() && !command.iter().any(|w| w.contains(['\n', '\0']))).then(|| words.join(" ") + "\n")
 }
 
 /// The processes of one run, to pause and to end.

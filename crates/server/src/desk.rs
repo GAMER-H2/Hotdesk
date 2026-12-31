@@ -14,6 +14,8 @@ pub enum Effect {
     Send { to: ClientId, message: ToClient },
     /// Start this run on a client.
     StartHosted { to: ClientId, run: RunId },
+    /// Start its command once more, next to it.
+    Again { to: ClientId, run: RunId, file: Option<String> },
 }
 
 /// A question that only one client sees.
@@ -60,6 +62,9 @@ pub struct Run {
     /// The files it runs with.
     #[serde(default)]
     pub system: Option<Hash>,
+    /// Whether it ever had a window.
+    #[serde(default)]
+    pub shown: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -78,6 +83,9 @@ pub struct Desk {
     /// The login of each PC. The server fills this in.
     #[serde(skip)]
     pub logins: HashMap<ClientId, String>,
+    /// Entries in the launcher that stand for something in another app: that app, and what to open in it.
+    #[serde(skip)]
+    pub links: HashMap<String, (String, String)>,
     pub prompts: Vec<Prompt>,
     /// Window sizes of native apps.
     #[serde(skip)]
@@ -441,8 +449,13 @@ impl Desk {
     fn launch(&mut self, by: ClientId, app: String, file: Option<String>, out: &mut Out) {
         let login = self.login(by);
         let mine = |id: &str| crate::apps::owner(id).is_none_or(|o| o == login);
-        let Some(a) = self.state.apps.iter().find(|a| a.id == app && mine(&a.id)).cloned() else {
+        let find = |app: &str| self.state.apps.iter().find(|a| a.id == app && mine(&a.id)).cloned();
+        let Some(a) = find(&app) else {
             return self.tell(by, "Not installed", &format!("There is no app called {}.", clean(&app)), out);
+        };
+        let (a, app, file) = match self.links.get(&app).and_then(|(to, what)| Some((find(to)?, what))) {
+            Some((to, what)) => (to.clone(), to.id, Some(what.clone())),
+            None => (a, app, file),
         };
         let Some(space) = self.client(by).map(|c| c.space) else { return };
         if a.native {
@@ -459,15 +472,19 @@ impl Desk {
             return self.focus(by, id, out);
         }
         // Few programs can share their files with a second copy of themselves.
-        match self.runs.iter().find(|r| r.1.order.app == app && r.1.order.login == login).map(|r| (*r.0, r.1.client)) {
-            Some((run, host)) if host == by => {
-                // Already here. If it has no window yet, it is still starting.
+        match self.runs.iter().find(|r| r.1.order.app == app && r.1.order.login == login).map(|r| (*r.0, r.1.client, r.1.shown)) {
+            Some((run, host, shown)) if host == by => {
+                let window = self.state.windows.iter().any(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run));
+                // Some go on without a window, and show one if they are started again. If it never had any, it is still starting.
+                if file.is_some() || shown && !window {
+                    out.1.push(Effect::Again { to: by, run, file });
+                }
                 if let Some(w) = self.state.windows.iter().find(|w| matches!(w.content, Content::Hosted { run: r, .. } if r == run)).map(|w| w.id) {
                     self.run(by, Action::MoveToSpace { window: w, space }, out);
                     self.run(by, Action::Raise { window: w }, out);
                 }
             }
-            Some((run, host)) => {
+            Some((run, host, _)) => {
                 let away = if self.online(host) { "" } else { ", which is not connected" };
                 let text = format!("{} is open on {}{away}.", a.name, self.name(host));
                 self.prompts.retain(|p| p.client != by || !matches!(p.kind, Ask::Elsewhere { .. }));
@@ -480,7 +497,7 @@ impl Desk {
 
     fn start(&mut self, to: ClientId, order: Order, space: SpaceId, rect: Option<Rect>, out: &mut Out) {
         let run = self.id();
-        self.runs.insert(run, Run { client: to, order, space, rect, moving: None, system: None });
+        self.runs.insert(run, Run { client: to, order, space, rect, moving: None, system: None, shown: false });
         out.1.push(Effect::StartHosted { to, run });
     }
 
@@ -499,7 +516,7 @@ impl Desk {
         let mut out: Out = Default::default();
         let Some(space) = self.client(c).filter(|c| c.online).map(|c| c.space) else { return out };
         let run = self.id();
-        self.runs.insert(run, Run { client: c, order: Order { app: OWN_SHELL.into(), login: self.login(c), ..Order::default() }, space, rect: None, moving: None, system: None });
+        self.runs.insert(run, Run { client: c, order: Order { app: OWN_SHELL.into(), login: self.login(c), ..Order::default() }, space, rect: None, moving: None, system: None, shown: false });
         out.1.push(Effect::Send { to: c, message: ToClient::OpenShell { run } });
         out
     }
@@ -566,6 +583,7 @@ impl Desk {
         if !(size.0.is_finite() && size.1.is_finite()) || self.state.windows.iter().any(|w| w.content == content) {
             return;
         }
+        r.shown = true;
         let (space, app, before) = (r.space, r.order.app.clone(), r.rect.take());
         let size = (size.0.clamp(1.0, 20_000.0), size.1.clamp(1.0, 20_000.0));
         let rect = before.unwrap_or_else(|| self.spot(space, size));
@@ -711,6 +729,25 @@ mod tests {
         let (_, e) = d.answer_elsewhere(2, p, true);
         assert!(matches!(e[..], [Effect::StartHosted { to: 2, .. }]), "{e:?}");
         assert_eq!(d.join(1, "Desk PC", (1920, 1036), None, &[run]).1, [run]);
+    }
+
+    #[test]
+    fn an_app_without_a_window_is_asked_for_one() {
+        let mut d = desk();
+        d.state.apps.push(App { id: "kim/game".into(), name: "Game".into(), summary: String::new(), icon: None, native: false });
+        d.links = [("kim/game".into(), ("firefox".into(), "fox://1".into()))].into();
+        let go = |d: &mut Desk, app: &str| d.act(1, Action::Launch { app: app.into(), file: None }).1;
+        let run = launch(&mut d, 1);
+        assert!(go(&mut d, "firefox").is_empty(), "it is still starting");
+        let w = open(&mut d, 1, run);
+        assert!(go(&mut d, "firefox").is_empty(), "its window is raised");
+        assert!(matches!(&go(&mut d, "kim/game")[..], [Effect::Again { to: 1, run: r, file: Some(f) }] if *r == run && f == "fox://1"));
+        d.act(1, Action::Closed { window: w });
+        assert!(matches!(&go(&mut d, "firefox")[..], [Effect::Again { file: None, .. }]));
+        d.act(1, Action::Ended { run, error: None });
+        let e = go(&mut d, "kim/game");
+        let Effect::StartHosted { run, .. } = e[0] else { panic!("{e:?}") };
+        assert_eq!((d.runs[&run].order.app.as_str(), d.runs[&run].order.file.as_deref()), ("firefox", Some("fox://1")));
     }
 
     #[test]

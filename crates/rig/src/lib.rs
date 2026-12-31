@@ -230,6 +230,9 @@ impl Pc {
         let sock = dir.join("run/porthole.sock");
         let mut c = Command::new(std::env::var_os("PORTHOLE").unwrap_or("porthole".into()));
         c.args(["--headless", &format!("{}x{}", size.0, size.1), "--test", "--socket"]).arg(&sock).stderr(log(&dir, "porthole.log"));
+        if let Some(gpu) = std::env::var_os("HOTDESK_GPU") {
+            c.arg("--gpu").arg(gpu);
+        }
         let screen = Some(Killed(c.spawn().expect("starting porthole")));
         let user = until("Porthole", || Conn::connect(&sock, Role::Test).ok());
         let mut p = Self { name: name.into(), dir, wire: Wire::to(s.addr()), screen, client: None, extra: None, user };
