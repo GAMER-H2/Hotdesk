@@ -1,0 +1,73 @@
+<script>
+  server let rows = []
+  server let pc = ""
+  server let fps = "–"
+  server let of = "measuring"
+  server let pace = ""
+  server let brief = ""
+  server let link = ""
+  server let flow = ""
+  server let waits = ""
+  server let names = []
+  server let log = ""
+  client let small = false
+
+  server fn close()
+</script>
+
+<window title="Performance" width=470 height=450>
+  <div class="card">
+    <div class="top" onpress={() => shell("drag", "overlay")}>
+      <b class="fps">{fps}</b>
+      <span class="of">{of}</span>
+      <button class="quiet x" label={small ? "More" : "Less"} onclick={() => { small = !small }}><img src={small ? "icon:plus" : "icon:minus"} label="" class="s"/></button>
+      <button class="quiet x" label="Close" onclick={() => close()}><img src="icon:close" label="" class="s"/></button>
+    </div>
+    {#if small}<p>{brief}</p>{/if}
+    {#if !small}
+      <div class="all">
+        {#if pace}<p>{pace}</p>{/if}
+        <div class="row head"><span class="name"></span><b class="cell">Server</b><b class="cell">{pc}</b></div>
+        {#each rows as r (r.name)}
+          <div class="row">
+            <span class="name">{r.name}</span>
+            <div class="cell"><span>{r.server.text}</span>{#if r.server.bar}<div class="bar"><div class="fill" class:hot={r.server.part > 90} style:width={`${r.server.part}%`}></div></div>{/if}</div>
+            <div class="cell"><span>{r.pc.text}</span>{#if r.pc.bar}<div class="bar"><div class="fill" class:hot={r.pc.part > 90} style:width={`${r.pc.part}%`}></div></div>{/if}</div>
+          </div>
+        {/each}
+        <div class="line"></div>
+        <p class="strong">To this PC: {link}</p>
+        <p>{flow}</p>
+        <p>{waits}</p>
+        {#each names as n, i (i)}
+          <div class="file"><span class="what">{n.name}</span><span>{n.rate}</span></div>
+        {/each}
+        <p class="log">{log}</p>
+      </div>
+    {/if}
+  </div>
+</window>
+
+<style>
+  window { background: transparent; align-items: flex-start; }
+  .card { display: flex; flex-direction: column; width: 470px; padding: 8px 12px 10px; border-radius: 10px; background: rgba(25, 23, 28, 0.88); border: 1px solid var(--line); font-size: 12px; }
+  .top { display: flex; align-items: center; gap: 8px; cursor: grab; }
+  .fps { font-size: 22px; color: var(--accent); }
+  .of { flex: 1; min-width: 0; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .x { width: 24px; height: 24px; padding: 0; }
+  .s { width: 12px; height: 12px; }
+  .all { display: flex; flex-direction: column; gap: 3px; }
+  .row { display: flex; gap: 12px; height: 24px; }
+  .head { height: 18px; margin-top: 4px; }
+  .name { width: 38px; color: var(--dim); }
+  .cell { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { height: 3px; border-radius: 2px; background: rgba(255, 255, 255, 0.1); }
+  .fill { height: 3px; border-radius: 2px; background: var(--accent); }
+  .hot { background: var(--bad); }
+  .line { height: 1px; margin: 4px 0; background: var(--line); }
+  p { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .strong { color: var(--fg); }
+  .file { display: flex; gap: 10px; height: 16px; }
+  .what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .log { margin-top: 2px; font-size: 11px; }
+</style>

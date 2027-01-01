@@ -250,6 +250,11 @@ impl System {
         self.state.read().unwrap().versions.contains_key(h).then(|| fs::read(self.dir.join(format!("{}.blob", h.hex()))).ok())?
     }
 
+    /// The file that a chunk is a part of.
+    pub fn name(&self, h: &Hash) -> Option<String> {
+        self.state.read().unwrap().chunks.get(h).map(|c| format!("/{}", c.path))
+    }
+
     pub fn chunk(&self, h: &Hash) -> Option<Vec<u8>> {
         let (path, ino, at, len) = {
             let s = self.state.read().unwrap();

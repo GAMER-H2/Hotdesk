@@ -16,6 +16,8 @@ pub enum Effect {
     StartHosted { to: ClientId, run: RunId },
     /// Start its command once more, next to it.
     Again { to: ClientId, run: RunId, file: Option<String> },
+    /// Show how busy everything is on this client, or stop that.
+    Overlay { on: ClientId },
 }
 
 /// A question that only one client sees.
@@ -90,6 +92,17 @@ pub struct Desk {
     /// Window sizes of native apps.
     #[serde(skip)]
     pub sizes: HashMap<String, (f32, f32)>,
+    /// Where windows were before their space changed its size.
+    #[serde(default)]
+    fitted: BTreeMap<WindowId, Fitted>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Fitted {
+    size: (f32, f32),
+    rect: Rect,
+    /// Where that put it. If it is elsewhere, someone has moved it since.
+    now: Rect,
 }
 
 type Out = (Vec<Change>, Vec<Effect>);
@@ -97,6 +110,9 @@ type Out = (Vec<Change>, Vec<Effect>);
 const BAR: f32 = 34.0;
 /// The run of a shell on a PC. It has the icon and the name of the terminal.
 const OWN_SHELL: &str = "terminal#pc";
+
+/// The entry in the launcher that is no window.
+pub const OVERLAY: &str = "performance";
 
 /// The app that lends a run its name and its icon.
 pub fn base(app: &str) -> &str {
@@ -149,11 +165,11 @@ impl Desk {
             Some(s) => s,
             None => self.new_space(id, name.into(), &mut out),
         };
-        self.fit(id, &mut out);
         // The window that its screen gives the keyboard to.
         let focus = self.state.windows.iter().filter(|w| w.space == space && w.state != WindowState::Minimized).max_by_key(|w| w.z).map(|w| w.id);
         let c = Client { id, name: name.into(), space, online: true, focus };
         self.put_client(c, &mut out);
+        self.fit(&mut out);
         // What this client no longer runs is gone. What it runs and nobody here knows of can't go on.
         let gone: Vec<RunId> = self.runs.iter().filter(|(r, x)| x.client == id && !running.contains(r)).map(|r| *r.0).collect();
         for r in gone {
@@ -170,6 +186,7 @@ impl Desk {
             (c.online, c.focus) = (false, None);
             self.put_client(c, &mut out);
         }
+        self.fit(&mut out);
         out
     }
 
@@ -216,14 +233,26 @@ impl Desk {
         id
     }
 
-    /// Spaces follow the screen of the client they were made for.
-    fn fit(&mut self, id: ClientId, out: &mut Out) {
-        let Some((w, h)) = self.screens.get(&id).copied() else { return };
-        let size = (w.max(320) as f32, h.max(240) as f32);
+    /// A space is as large as the screen that shows it, or the largest of several. Its windows come along.
+    fn fit(&mut self, out: &mut Out) {
         for s in &mut self.state.spaces {
-            if self.owners.get(&s.id) == Some(&id) && s.size != size {
-                s.size = size;
-                out.0.push(Change::Space(s.clone()));
+            let here = self.state.clients.iter().filter(|c| c.online && c.space == s.id).filter_map(|c| self.screens.get(&c.id));
+            let Some((w, h)) = here.max_by_key(|s| s.0 as u64 * s.1 as u64) else { continue };
+            let (old, new) = (s.size, ((*w).max(320) as f32, (*h).max(240) as f32));
+            if old == new {
+                continue;
+            }
+            s.size = new;
+            out.0.push(Change::Space(s.clone()));
+            for w in self.state.windows.iter_mut().filter(|w| w.space == s.id) {
+                // From where the user has put it, so that going back and forth doesn't shift it.
+                let f = self.fitted.get(&w.id).filter(|f| f.now == w.rect).copied().unwrap_or(Fitted { size: old, rect: w.rect, now: w.rect });
+                let now = refit(f.rect, f.size, new);
+                self.fitted.insert(w.id, Fitted { now, ..f });
+                if w.rect != now {
+                    w.rect = now;
+                    out.0.push(Change::Window(w.clone()));
+                }
             }
         }
     }
@@ -233,6 +262,7 @@ impl Desk {
     pub fn act(&mut self, by: ClientId, a: Action) -> Out {
         let mut out: Out = Default::default();
         self.run(by, a, &mut out);
+        self.fit(&mut out);
         out
     }
 
@@ -260,7 +290,6 @@ impl Desk {
             }
             Action::Screen { w, h } => {
                 self.screens.insert(by, (w, h));
-                self.fit(by, out);
             }
             Action::Launch { app, file } => self.launch(by, app, file, out),
             Action::Place { window, rect } => {
@@ -288,6 +317,7 @@ impl Desk {
                 if self.state.space(space).is_some() {
                     let top = self.top();
                     self.change(window, out, |w| (w.space, w.z) = (space, top));
+                    self.fitted.remove(&window);
                     if let Some(Content::Hosted { run, .. }) = self.state.window(window).map(|w| w.content)
                         && let Some(r) = self.runs.get_mut(&run)
                     {
@@ -388,6 +418,7 @@ impl Desk {
                 self.files.remove(&i);
                 self.whose.remove(&i);
             }
+            self.fitted.remove(&id);
             self.prompts.retain(|p| !matches!(p.kind, Ask::GiveAway { window, .. } if window == id));
             out.0.push(Change::WindowGone(id));
         }
@@ -458,6 +489,9 @@ impl Desk {
             None => (a, app, file),
         };
         let Some(space) = self.client(by).map(|c| c.space) else { return };
+        if a.id == OVERLAY {
+            return out.1.push(Effect::Overlay { on: by });
+        }
         if a.native {
             let instance = self.id();
             let id = self.id();
@@ -617,6 +651,28 @@ impl Desk {
     }
 }
 
+/// Where a window goes when its space gets another size. At the edges it stays there, and elsewhere it keeps its size
+/// and its place among the others, as far as there is room.
+fn refit(r: Rect, from: (f32, f32), to: (f32, f32)) -> Rect {
+    if from == to {
+        return r;
+    }
+    let one = |at: f32, len: f32, from: f32, to: f32, tall: bool| {
+        let (start, end) = (at <= 1.0, at + len >= from - 1.0);
+        if start && end {
+            return (0.0, to);
+        }
+        // Half of the screen stays half of it.
+        let len = if tall && (start || end) { (len * to / from).round() } else { len.min(to) };
+        let room = from - len.max(1.0);
+        let part = if end { 1.0 } else if start || room <= 0.0 { 0.0 } else { (at / room).clamp(0.0, 1.0) };
+        ((part * (to - len)).round().max(0.0), len)
+    };
+    let (y, h) = one(r.y, r.h, from.1, to.1, false);
+    let (x, w) = one(r.x, r.w, from.0, to.0, r.y <= 1.0 && r.y + r.h >= from.1 - 1.0);
+    Rect::new(x, y, w, h)
+}
+
 /// Text from outside, cut to a sensible length.
 fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(300).collect::<String>().trim().into()
@@ -680,6 +736,52 @@ mod tests {
             assert_eq!(mirror, d.state, "after step {i}");
         }
         assert!(d.state.windows.is_empty() && d.state.spaces.len() == 2);
+    }
+
+    #[test]
+    fn a_space_follows_the_screen_that_shows_it() {
+        let mut d = desk();
+        let laptop = d.client(2).unwrap().space;
+        let place = |d: &mut Desk, r: Rect| {
+            d.act(2, Action::Launch { app: "files".into(), file: None });
+            let window = d.state.windows.last().unwrap().id;
+            d.act(2, Action::Place { window, rect: r });
+        };
+        let before = [
+            Rect::new(0.0, 0.0, 683.0, 724.0),
+            Rect::new(683.0, 0.0, 683.0, 724.0),
+            Rect::new(100.0, 50.0, 600.0, 400.0),
+            Rect::new(0.0, 0.0, 1366.0, 724.0),
+            Rect::new(1066.0, 624.0, 300.0, 100.0),
+        ];
+        before.iter().for_each(|r| place(&mut d, *r));
+        let rects = |d: &Desk| d.state.windows.iter().map(|w| w.rect).collect::<Vec<_>>();
+        let mut mirror = d.state.clone();
+        d.leave(2);
+        assert_eq!(d.state.space(laptop).unwrap().size, (1366.0, 724.0), "nobody looks");
+        mirror.apply(&DeskUpdate { seq: 0, by: 2, op: 0, changes: vec![Change::Client(d.client(2).unwrap().clone())] });
+        let (changes, _) = d.act(1, Action::EnterSpace { space: laptop });
+        mirror.apply(&DeskUpdate { seq: 0, by: 1, op: 0, changes });
+        assert_eq!(mirror, d.state);
+        assert_eq!(d.state.space(laptop).unwrap().size, (1920.0, 1036.0));
+        let now = rects(&d);
+        assert_eq!(now[0], Rect::new(0.0, 0.0, 960.0, 1036.0));
+        assert_eq!(now[1], Rect::new(960.0, 0.0, 960.0, 1036.0));
+        assert_eq!((now[2].w, now[2].h), (600.0, 400.0));
+        assert!(now[2].x > 100.0 && now[2].y > 50.0);
+        assert_eq!(now[3], Rect::new(0.0, 0.0, 1920.0, 1036.0));
+        assert_eq!(now[4], Rect::new(1620.0, 936.0, 300.0, 100.0));
+        // With both there, the larger screen counts.
+        d.join(2, "Laptop", (1366, 724), None, &[]);
+        assert_eq!(rects(&d), now);
+        // One is moved there, and the others are where they were once only the small one is left.
+        let window = d.state.windows[2].id;
+        d.act(1, Action::Place { window, rect: Rect::new(900.0, 600.0, 1500.0, 300.0) });
+        d.act(1, Action::CreateSpace { name: None });
+        assert_eq!(d.state.space(laptop).unwrap().size, (1366.0, 724.0));
+        let after = rects(&d);
+        assert_eq!([after[0], after[1], after[3], after[4]], [before[0], before[1], before[3], before[4]]);
+        assert!(after[2].x >= 0.0 && after[2].x + after[2].w <= 1366.0, "{:?}", after[2]);
     }
 
     #[test]

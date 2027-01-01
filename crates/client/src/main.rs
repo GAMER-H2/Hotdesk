@@ -3,6 +3,7 @@
 mod cache;
 mod config;
 mod control;
+mod figures;
 mod homefs;
 mod host;
 mod mount;

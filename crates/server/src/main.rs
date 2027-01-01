@@ -9,6 +9,7 @@ mod homes;
 mod init;
 mod logins;
 mod native;
+mod overlay;
 mod pcs;
 mod session;
 mod system;

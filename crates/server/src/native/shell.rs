@@ -1,6 +1,6 @@
 //! The taskbar, the launcher and the notifications. Each client has its own, because they show where it is.
 
-use std::{any::Any, collections::HashMap, sync::Arc};
+use std::{any::Any, collections::{HashMap, HashSet}, sync::Arc};
 
 use dmfl_sdk::{Cx, Logic, scene::Value};
 use lift::{Action, ClientId, Content, DeskState, NoticeId, Shell, WindowState};
@@ -16,6 +16,8 @@ pub struct ShellState {
     pub runs: Vec<(String, ClientId, String)>,
     /// The login of each PC.
     pub logins: HashMap<ClientId, String>,
+    /// Those that can use `sudo`.
+    pub admins: HashSet<String>,
     /// What each PC that is here has.
     pub pcs: Vec<Known>,
     pub server: String,
@@ -38,6 +40,7 @@ fn icon(d: &DeskState, app: &str) -> Value {
         "notes" => "icon:notes".into(),
         "terminal" => "icon:terminal".into(),
         "settings" => "icon:settings".into(),
+        desk::OVERLAY => "icon:meter".into(),
         _ => d.apps.iter().find(|a| a.id == app).and_then(|a| a.icon).map(|h| h.hex()).into(),
     }
 }
@@ -96,7 +99,7 @@ impl App {
     /// Everyone's, and those of this login.
     fn apps<'a>(&self, s: &'a ShellState) -> impl Iterator<Item = &'a lift::App> {
         let login = self.login(s);
-        s.desk.apps.iter().filter(move |a| crate::apps::owner(&a.id).is_none_or(|o| o == login))
+        s.desk.apps.iter().filter(move |a| crate::apps::owner(&a.id).is_none_or(|o| o == login) && (a.id != desk::OVERLAY || s.admins.contains(&login)))
     }
 
     fn launcher(&self, cx: &mut Cx, s: &ShellState) {
@@ -173,6 +176,7 @@ impl Logic for App {
             Shell::Panel => self.panel(cx, &s),
             Shell::Launcher => self.launcher(cx, &s),
             Shell::Notices => self.notices(cx, &s),
+            Shell::Overlay => {}
         }
         self.now = Some(*s);
     }

@@ -1,0 +1,11 @@
+[package]
+name = "hotdesk-meter"
+description = "How busy a computer is"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lift.workspace = true
+rustix = { version = "1", features = ["fs"] }

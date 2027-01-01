@@ -287,6 +287,14 @@ impl Homes {
         self.0.lock().unwrap().retain(|r, _| goes_on(r));
     }
 
+    /// Where a file is that a run has open, as seen from the home folder.
+    pub fn path(&self, by: ClientId, run: RunId, file: u64) -> Option<String> {
+        let s = self.0.lock().unwrap().get(&run).filter(|s| s.client == by).cloned()?;
+        let f = s.file(file).ok()?;
+        let p = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()?;
+        Some(p.strip_prefix(&s.login.home).unwrap_or(&p).to_string_lossy().into())
+    }
+
     pub fn answer(&self, by: ClientId, run: RunId, op: u64, what: HomeRequest) -> Response {
         let Some(s) = self.0.lock().unwrap().get(&run).filter(|s| s.client == by).cloned() else { return Response::Error(Failure::Over) };
         let run = || s.run(what).unwrap_or_else(Response::Error);

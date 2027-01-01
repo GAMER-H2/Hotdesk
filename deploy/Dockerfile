@@ -8,8 +8,8 @@ RUN pacman -Syu --noconfirm --needed rust git cmake clang wayland libxkbcommon p
  && rm -rf /var/cache/pacman/pkg/*
 ENV CARGO_TARGET_DIR=/target CARGO_PROFILE_RELEASE_DEBUG=0
 # Exact versions, so an update of them is never missed because of Docker's cache.
-ARG PORTHOLE=2e9e30b3f73b7962d033a9044b9a23db6d145cdc
-ARG DMFL=d1a2f1c311ef36f6c6eb268b0334c5507760f7c9
+ARG PORTHOLE=876592f736e6c393c4e024fa4c3a477d5fb4a240
+ARG DMFL=b9749200e8357d43abbce198881ac2d06e8de5cd
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/porthole --rev $PORTHOLE porthole
 RUN cargo install --locked --root /out --git https://github.com/GAMER-H2/dmfl --rev $DMFL dmfl-ui-host
 COPY Cargo.toml Cargo.lock /src/

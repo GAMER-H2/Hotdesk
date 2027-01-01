@@ -27,6 +27,7 @@ use tokio::{
 
 use crate::{
     cache::{BLOCK, Cache, Copy},
+    figures,
     run::call,
 };
 
@@ -339,7 +340,10 @@ impl Shared {
     }
 
     async fn ask(&self, what: Ask) -> Res<Response> {
-        self.send(&self.request(what), Class::Blocking).await.map_err(|e| e.unwrap_or(Errno::EBADF))
+        let begun = Instant::now();
+        let r = self.send(&self.request(what), Class::Blocking).await;
+        figures::waited(begun);
+        r.map_err(|e| e.unwrap_or(Errno::EBADF))
     }
 
     async fn stat(&self, what: Ask) -> Res<Stat> {
@@ -354,7 +358,12 @@ impl Shared {
 
     async fn ask_as(&self, file: u64, what: Ask, class: Class) -> Res<Response> {
         let r = self.request(what);
-        match self.send(&r, class).await {
+        let begun = Instant::now();
+        let sent = self.send(&r, class).await;
+        if class == Class::Blocking {
+            figures::waited(begun);
+        }
+        match sent {
             Err(None) => {}
             r => return r.map_err(|e| e.unwrap_or(Errno::EIO)),
         }
@@ -672,7 +681,9 @@ impl Shared {
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let r = self.ask_file(file, Ask::Read { file, at, len }).await;
         self.waiting.fetch_sub(1, Ordering::Relaxed);
-        if let Response::Blob(b) = r? { Ok(b) } else { Err(Errno::EIO) }
+        let Response::Blob(b) = r? else { return Err(Errno::EIO) };
+        figures::fetched(b.len());
+        Ok(b)
     }
 
     /// Gets the rest of a file while the app has it open, so that it waits for the network less and less.
@@ -724,6 +735,7 @@ impl Shared {
 
     async fn read_kept(self: &Arc<Self>, file: u64, k: Arc<Kept>, at: u64, len: u32) -> Res<Vec<u8>> {
         if let Some(b) = k.copy.read(at, len as usize) {
+            figures::here(b.len());
             return Ok(b);
         }
         let end = (at + len as u64).min(k.copy.size);

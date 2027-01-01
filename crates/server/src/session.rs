@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +26,7 @@ use crate::{
     homes::Homes,
     logins,
     native::{After, Ask, Natives, Resized, Running, ShellState, poster},
+    overlay::{Overlays, Traffic},
     pcs::Known,
     system::System,
 };
@@ -58,12 +59,16 @@ pub struct Server {
     pub me: Identity,
     pub token: Option<String>,
     pub desk: Mutex<Desk>,
-    links: Mutex<HashMap<ClientId, (Connection, UnboundedSender<ToClient>)>>,
+    pub links: Mutex<HashMap<ClientId, (Connection, UnboundedSender<ToClient>)>>,
     pub devices: Mutex<BTreeMap<String, Device>>,
     /// Those that are here and have told what they have.
     pub pcs: Mutex<BTreeMap<ClientId, Known>>,
-    /// PCs that can start a command next to an app that runs there.
-    again: Mutex<HashSet<ClientId>>,
+    /// What the PCs that are here can do.
+    features: Mutex<HashMap<ClientId, Vec<String>>>,
+    /// Logins that can use `sudo`, as of the last look.
+    admins: Mutex<HashSet<String>>,
+    pub overlays: Mutex<Overlays>,
+    pub traffic: Mutex<HashMap<ClientId, Arc<Traffic>>>,
     pub natives: Natives,
     pub homes: Homes,
     pub system: System,
@@ -99,7 +104,10 @@ impl Server {
             links: Mutex::default(),
             devices: Mutex::new(devices),
             pcs: Mutex::default(),
-            again: Mutex::default(),
+            features: Mutex::default(),
+            admins: Mutex::default(),
+            overlays: Mutex::default(),
+            traffic: Mutex::default(),
             natives,
             homes,
             system,
@@ -168,7 +176,9 @@ impl Server {
 
     /// Takes the list of apps over into the desk.
     pub fn refresh_apps(&self) {
-        self.apps.refresh(&logins::all());
+        let all = logins::all();
+        *self.admins.lock().unwrap() = all.iter().map(|l| l.name.clone()).filter(|n| logins::is_admin(n)).collect();
+        self.apps.refresh(&all);
         let native = self.natives.catalog();
         let sizes = native.iter().map(|(a, s)| (a.id.clone(), *s)).collect();
         let mut apps: Vec<App> = native.into_iter().map(|a| a.0).chain(self.apps.list()).collect();
@@ -201,13 +211,12 @@ impl Server {
             }
             let resized: Vec<_> = changes
                 .iter()
-                .filter_map(|c| match c {
-                    Change::Window(w) => match w.content {
-                        Content::Native(i) => Some((i, content_size(&d, w))),
-                        _ => None,
-                    },
-                    _ => None,
+                .flat_map(|c| match c {
+                    Change::Window(w) => vec![w],
+                    Change::Space(s) => d.state.windows.iter().filter(|w| w.space == s.id).collect(),
+                    _ => vec![],
                 })
+                .filter_map(|w| if let Content::Native(i) = w.content { Some((i, content_size(&d, w))) } else { None })
                 .collect();
             let m = ToClient::Desk(DeskUpdate { seq: d.state.seq, by, op, changes });
             for (c, (_, tx)) in self.links.lock().unwrap().iter() {
@@ -256,8 +265,13 @@ impl Server {
         }
     }
 
+    pub fn has(&self, c: ClientId, feature: &str) -> bool {
+        self.features.lock().unwrap().get(&c).is_some_and(|f| f.iter().any(|x| x == feature))
+    }
+
     fn effect(&self, e: Effect) {
         match e {
+            Effect::Overlay { on } => self.toggle_overlay(on),
             Effect::StartNative { instance, app, file } => self.start_native(instance, &app, file),
             Effect::StopNative { instance } => self.natives.stop(instance),
             Effect::Send { to, message } => self.send(to, message),
@@ -285,7 +299,7 @@ impl Server {
 
     fn again(&self, to: ClientId, run: RunId, file: Option<String>) {
         let Some(o) = self.desk.lock().unwrap().runs.get(&run).map(|r| r.order.clone()) else { return };
-        if self.again.lock().unwrap().contains(&to)
+        if self.has(to, "again")
             && let Some((command, _)) = logins::find(&o.login).and_then(|l| self.command(&l, &o.app, file.as_deref()))
         {
             self.send(to, ToClient::Again { run, command });
@@ -390,6 +404,7 @@ impl Server {
             match ask {
                 Ask::Act(by, a) => self.act(by, 0, a),
                 Ask::Pc(c, a) => self.ask_pc(c, a),
+                Ask::NoOverlay(c) => self.close_overlay(c),
                 Ask::ShellOf(c) => {
                     if self.pcs.lock().unwrap().get(&c).is_some_and(|k| k.local.shell) {
                         self.change(0, 0, |d| d.shell_of(c));
@@ -425,13 +440,14 @@ impl Server {
 
     pub fn refresh_shells(&self) {
         let pcs = self.pcs.lock().unwrap().values().cloned().collect();
+        let admins = self.admins.lock().unwrap().clone();
         let s = {
             let d = self.desk.lock().unwrap();
             let runs = d.runs.values().map(|r| (r.order.app.clone(), r.client, r.order.login.clone())).collect();
-            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, logins: d.logins.clone(), pcs, server: self.name.clone(), time: chrono::Local::now() })
+            Arc::new(ShellState { desk: d.state.clone(), prompts: d.prompts.clone(), runs, logins: d.logins.clone(), admins, pcs, server: self.name.clone(), time: chrono::Local::now() })
         };
         for c in s.desk.clients.iter().filter(|c| c.online) {
-            for w in Shell::ALL {
+            for w in Shell::ALL.into_iter().filter(|w| *w != Shell::Overlay) {
                 if let Some(r) = self.natives.get(w.instance(c.id)) {
                     // The shell never asks for anything when it is told what is going on, so this can't go in circles.
                     r.event(Box::new(s.clone()));
@@ -603,14 +619,15 @@ impl Server {
             let old = self.links.lock().unwrap().insert(me, (conn.clone(), out.clone()));
             // It tells again what it has.
             self.pcs.lock().unwrap().remove(&me);
-            let mut again = self.again.lock().unwrap();
-            if h.features.iter().any(|f| f == "again") { again.insert(me) } else { again.remove(&me) };
-            drop(again);
+            self.features.lock().unwrap().insert(me, h.features.clone());
             if let Some((c, _)) = old {
                 c.close(3u32.into(), b"replaced");
             }
             o
         });
+        if self.has(me, "figures") {
+            self.send(me, ToClient::Overlay(self.has_overlay(me)));
+        }
         let writer = tokio::spawn(async move {
             while let Some(m) = from.recv().await {
                 wire::send(&mut tx, &m).await?;
@@ -636,6 +653,7 @@ impl Server {
                 Ok(Ok(ToServer::Do { op, action })) => self.act(me, op, action),
                 Ok(Ok(ToServer::Pc(p))) => self.told(me, &h.name, *p),
                 Ok(Ok(ToServer::Local(l))) => self.told_more(me, l),
+                Ok(Ok(ToServer::Figures(f))) => self.figures(me, *f),
                 Ok(Ok(ToServer::Hello(_))) => break "greeted twice".into(),
                 Ok(Err(e)) => break format!("{e:#}"),
                 Err(_) => break "went silent".into(),
@@ -663,6 +681,7 @@ impl Server {
     }
 
     async fn stream(self: Arc<Self>, me: ClientId, name: &str, mut tx: SendStream, mut rx: RecvStream) -> Result<()> {
+        let traffic = self.traffic(me);
         match wire::recv(&mut rx).await? {
             StreamHead::Control => bail!("a second control stream"),
             StreamHead::App { instance, have_revision } => {
@@ -685,6 +704,7 @@ impl Server {
                 app.join(me, have_revision, out.clone());
                 let writer = async {
                     while let Some(b) = from.recv().await {
+                        traffic.count(&traffic.windows, b.len(), || None);
                         wire::send(&mut tx, &Frame(b)).await?;
                     }
                     anyhow::Ok(())
@@ -718,17 +738,51 @@ impl Server {
                     Request::Chunks(list) => {
                         anyhow::ensure!(list.len() <= 4096, "too many chunks at once");
                         for hash in list {
-                            let s = self.clone();
+                            let (s, begun) = (self.clone(), Instant::now());
                             let r = tokio::task::spawn_blocking(move || s.system.chunk(&hash).map(|d| pack(&d))).await?;
+                            traffic.answered(begun);
                             match r {
-                                Some(zstd) => wire::send(&mut tx, &Response::Chunk { hash, zstd: zstd? }).await?,
+                                Some(zstd) => {
+                                    let zstd = zstd?;
+                                    traffic.count(&traffic.programs, zstd.len(), || self.system.name(&hash));
+                                    wire::send(&mut tx, &Response::Chunk { hash, zstd }).await?
+                                }
                                 None => return wire::send(&mut tx, &Response::Error(Failure::NotFound)).await,
                             }
                         }
                     }
                     r => {
                         let s = self.clone();
-                        let a = tokio::task::spawn_blocking(move || s.answer(me, r)).await?;
+                        let a = tokio::task::spawn_blocking(move || {
+                            let begun = Instant::now();
+                            let a = match r {
+                                Request::Home { run, op, what } => {
+                                    let saved: usize = if let HomeRequest::Write { parts, .. } = &what { parts.iter().map(|p| p.data.len()).sum() } else { 0 };
+                                    let file = match &what {
+                                        HomeRequest::Read { file, .. } | HomeRequest::Write { file, .. } => *file,
+                                        _ => 0,
+                                    };
+                                    let a = s.homes.answer(me, run, op, what);
+                                    let name = || s.homes.path(me, run, file);
+                                    if saved > 0 {
+                                        traffic.count(&traffic.saved, saved, name);
+                                    } else if let Response::Blob(b) = &a {
+                                        traffic.count(&traffic.files, b.len(), name);
+                                    }
+                                    a
+                                }
+                                r => {
+                                    let a = s.answer(r);
+                                    if let Response::Blob(b) = &a {
+                                        traffic.count(&traffic.programs, b.len(), || None);
+                                    }
+                                    a
+                                }
+                            };
+                            traffic.answered(begun);
+                            a
+                        })
+                        .await?;
                         wire::send(&mut tx, &a).await?;
                     }
                 }
@@ -738,16 +792,15 @@ impl Server {
         }
     }
 
-    fn answer(&self, me: ClientId, r: Request) -> Response {
+    fn answer(&self, r: Request) -> Response {
         match r {
             Request::Blob(h) => self.apps.icon(&h).or_else(|| self.system.list(&h)).map_or(Response::Error(Failure::NotFound), Response::Blob),
-            Request::Chunks(_) => Response::Error(Failure::Denied),
+            Request::Chunks(_) | Request::Home { .. } => Response::Error(Failure::Denied),
             Request::Trace { app } => Response::Hashes(self.system.trace(&app)),
             Request::PutTrace { app, chunks } => match self.system.put_trace(&app, &chunks) {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(Failure::Other(format!("{e:#}"))),
             },
-            Request::Home { run, op, what } => self.homes.answer(me, run, op, what),
         }
     }
 

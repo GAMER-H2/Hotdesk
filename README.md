@@ -127,6 +127,8 @@ Steam has to stay open on a PC while it downloads them. Closing its window doesn
 | Switch or close windows | Alt + Tab, Alt + F4 |
 | Set up the screen, the sound or the storage | **Settings** in the launcher |
 | Open a shell of the PC itself | **Open a shell of this PC**, at the top of a terminal |
+| Full screen, and back | Super + F. Games do it themselves |
+| See how busy everything is (admins) | **Performance** in the launcher. Again closes it |
 | Change the volume | The volume keys, or the button at the bottom right |
 | Log out (real PCs) | Launcher, then **Log out** |
 
@@ -134,8 +136,20 @@ Steam has to stay open on a PC while it downloads them. Closing its window doesn
   same window at once. A shell of a PC is the exception: it is only seen on that PC.
 - **Linux apps** run on the PC in front of you, with the programs and the home folder of the server.
   The other PCs show where they are.
+- **A space** is as large as the screen that shows it, or the largest of several, and its windows
+  come along.
 - **Settings** are kept on the server for each PC. A new resolution goes back after 15 seconds
   unless you keep it, in case the screen stays black.
+
+### Performance
+
+It stays above everything, also above games, and you can drag it by its top. It shows the processor, memory,
+graphics card, drive and network of the server and the PC in front of you, the frames of the app in front,
+and what is being sent. As long as it is open, each second becomes a line in a CSV file in `~/Performance` on the
+server, with more figures than there is room for on the screen. Nothing else is recorded.
+
+In Docker, the network of the server is that of its container. How much a figure says depends on the driver:
+for Intel graphics cards it is the time they were awake, without memory, and for NVIDIA there is none.
 
 The server also has commands, see `hotdesk help` in a terminal, or
 `docker compose exec server hotdesk help`.
@@ -168,8 +182,8 @@ server up, logs, a shell, logging out and power.
   after 6 ms, and dragging a window feels the same with 50 ms to the server as with none.
 - **Tried** on a real PC with CachyOS: YouTube in 4K at 60 frames, and SuperTuxKart in 1440p at
   165, with no difference anyone could feel.
-- **Steam** reaches its login window, and Proton runs a small Direct3D 12 program in full screen, on a
-  simulated PC with an Intel graphics card. A real game hasn't been tried yet.
+- **Cyberpunk 2077** runs with Steam and Proton on the same PC, about as fast as it should. Its first start took ten
+  minutes.
 - **Only x86-64 PCs with AMD or Intel graphics.** For NVIDIA there is no driver yet.
 - **Missing:** a desktop across several screens, Bluetooth, screen sharing,
   starting PCs over the network, and encryption of programs on a PC's drive.

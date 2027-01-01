@@ -449,7 +449,12 @@ impl Cache {
             self.stats.waited.fetch_add(1, Ordering::Relaxed);
             let (c, b2, next) = (self.clone(), b.clone(), span.end..(span.end + 8).min(b.pieces.len()));
             tokio::spawn(async move { c.need(&b2, next, Class::Data).await });
+            let begun = Instant::now();
             self.need(b, span, Class::Blocking).await?;
+            crate::figures::waited(begun);
+            crate::figures::fetched(len.min(b.size.saturating_sub(at) as usize));
+        } else {
+            crate::figures::here(len.min(b.size.saturating_sub(at) as usize));
         }
         Ok(b.read(at, len)?)
     }

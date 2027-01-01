@@ -6,6 +6,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::Instant,
 };
 
 use lift::{link::Event, *};
@@ -15,6 +16,7 @@ use tokio::sync::{mpsc::UnboundedReceiver, mpsc::UnboundedSender, oneshot, watch
 
 use crate::{
     config::Config,
+    figures,
     host::{self, Host},
     porthole::News,
     run::{self, Ctx, Order, Run, Tell},
@@ -72,6 +74,10 @@ pub struct Session {
     told: Option<Local>,
     /// Shells of this PC, by run.
     shells: HashMap<RunId, Option<Shown>>,
+    /// Measures this PC while the overlay is shown.
+    meter: Option<UnboundedReceiver<Machine>>,
+    /// What Porthole said about the last second, and when.
+    pace: Option<(Instant, Screen)>,
 }
 
 /// The program that shows a shell. It ends when this is dropped.
@@ -91,6 +97,13 @@ fn shell_window(run: RunId) -> u64 {
 async fn heard(s: &mut Option<Speaker>) -> Option<Option<Sound>> {
     match s {
         Some(s) => s.news.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn measured(m: &mut Option<UnboundedReceiver<Machine>>) -> Option<Machine> {
+    match m {
+        Some(m) => m.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -186,6 +199,8 @@ impl Session {
             more: false,
             told: None,
             shells: HashMap::new(),
+            meter: None,
+            pace: None,
         }
     }
 
@@ -206,6 +221,7 @@ impl Session {
                     self.report();
                 }
                 _ = look.tick() => self.look(),
+                Some(m) = measured(&mut self.meter) => self.figures(m),
                 Some(a) = asks.recv() => match a {
                     Ask::Status(to) => drop(to.send(self.status())),
                     Ask::Leave { now } => self.leave(now),
@@ -252,6 +268,30 @@ impl Session {
         }
     }
 
+    /// Shows the overlay or not, as the server says.
+    fn overlay(&mut self, on: bool) {
+        if on == self.meter.is_some() {
+            return;
+        }
+        self.pace = None;
+        self.meter = on.then(|| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            hotdesk_meter::watch(std::path::Path::new("/"), move |m| tx.send(m).is_ok());
+            rx
+        });
+        // What happened until now doesn't count.
+        figures::take(Default::default());
+        self.port(p::FromSession::Watch(on));
+        self.show();
+    }
+
+    fn figures(&self, machine: Machine) {
+        if self.trouble.is_none() {
+            let screen = self.pace.as_ref().filter(|p| p.0.elapsed().as_secs_f32() < 2.5).map(|p| p.1.clone());
+            self.ctx.link.send(ToServer::Figures(Box::new(Figures { machine, screen, reads: figures::take(self.ctx.link.rtt()) })));
+        }
+    }
+
     fn status(&self) -> Status {
         let s = &self.ctx.cache.stats;
         let n = |x: &std::sync::atomic::AtomicUsize| x.load(std::sync::atomic::Ordering::Relaxed);
@@ -291,6 +331,9 @@ impl Session {
                 self.more = w.features.iter().any(|f| f == "local");
                 self.ctx.reserves.store(w.features.iter().any(|f| f == "reserve"), std::sync::atomic::Ordering::Relaxed);
                 self.tells = w.features.iter().any(|f| f == "pc");
+                if !w.features.iter().any(|f| f == "figures") {
+                    self.overlay(false);
+                }
                 (self.me, self.desk) = (w.you, w.desk);
                 self.mine.clear();
                 self.trouble = None;
@@ -393,6 +436,7 @@ impl Session {
             }
             ToClient::Sound(c) => self.sound(sound::Do::Set(c)),
             ToClient::Leave => self.leave(false),
+            ToClient::Overlay(on) => self.overlay(on),
             ToClient::OpenShell { run } => {
                 if self.leaving {
                     return self.act(Action::Ended { run, error: None });
@@ -439,6 +483,9 @@ impl Session {
         }
         let Some(space) = d.clients.iter().find(|c| c.id == self.me).and_then(|c| d.space(c.space)) else { return };
         let mut wanted: Vec<(String, InstanceId)> = [("panel", Shell::Panel), ("launcher", Shell::Launcher), ("notices", Shell::Notices)].map(|(n, s)| (n.into(), s.instance(self.me))).into();
+        if self.meter.is_some() {
+            wanted.push(("overlay".into(), Shell::Overlay.instance(self.me)));
+        }
         let mut windows = vec![];
         for w in d.windows.iter().filter(|w| w.space == space.id) {
             let kind = match w.content {
@@ -485,6 +532,9 @@ impl Session {
                     self.port(p::FromSession::Display(d));
                 }
                 (self.sent, self.seen) = (None, 0);
+                if self.meter.is_some() {
+                    self.port(p::FromSession::Watch(true));
+                }
                 match &self.trouble {
                     Some(t) => self.port(p::FromSession::Freeze(Some(t.clone()))),
                     None => self.port(p::FromSession::Freeze(None)),
@@ -568,6 +618,10 @@ impl Session {
                 }
             }
             p::Event::Frozen => {}
+            p::Event::Pace(p) => {
+                let s = Screen { shown: p.shown, drawn: p.drawn, gap: p.gap, wait: p.wait, compose: p.draw, rate: p.rate, vrr: p.vrr, direct: p.direct };
+                self.pace = Some((Instant::now(), s));
+            }
             p::Event::Monitors { all, look } => {
                 let mode = |m: &p::Mode| Mode { w: m.w, h: m.h, rate: m.rate };
                 self.pc.monitors = all.iter().map(|m| Monitor { id: m.id.clone(), name: m.name.clone(), modes: m.modes.iter().map(mode).collect() }).collect();

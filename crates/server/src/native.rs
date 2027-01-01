@@ -2,6 +2,7 @@
 
 mod files;
 mod notes;
+mod overlay;
 mod settings;
 mod shell;
 
@@ -27,12 +28,14 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub use shell::ShellState;
 
-use crate::{home::Home, pcs::PcAsk};
+use crate::{desk, home::Home, pcs::PcAsk};
 
 /// What an app can ask of the server.
 pub enum Ask {
     Act(ClientId, Action),
     Pc(ClientId, PcAsk),
+    /// Close the overlay there.
+    NoOverlay(ClientId),
     /// A shell on that PC, seen only there.
     ShellOf(ClientId),
     /// Answers an offer to move an app here.
@@ -102,8 +105,8 @@ impl Logic for OnServer {
     }
 }
 
-const SHELL: [(&str, &str); 3] =
-    [("panel", include_str!("../../../apps/panel.dmfl")), ("launcher", include_str!("../../../apps/launcher.dmfl")), ("notices", include_str!("../../../apps/notices.dmfl"))];
+const SHELL: [(&str, &str); 4] =
+    [("panel", include_str!("../../../apps/panel.dmfl")), ("launcher", include_str!("../../../apps/launcher.dmfl")), ("notices", include_str!("../../../apps/notices.dmfl")), ("overlay", include_str!("../../../apps/overlay.dmfl"))];
 
 struct Inner {
     app: Instance,
@@ -201,6 +204,7 @@ impl Natives {
                 let w = &self.apps[k.id].program.window;
                 (lift::App { id: k.id.into(), name, summary: k.summary.into(), icon: None, native: true }, (w.width, w.height))
             })
+            .chain([(lift::App { id: desk::OVERLAY.into(), name: "Performance".into(), summary: "Shows how busy the server and this PC are".into(), icon: None, native: true }, (0.0, 0.0))])
             .collect()
     }
 
@@ -226,7 +230,7 @@ impl Natives {
     pub fn start_shell(&self, client: ClientId, login: &Login, post: Post) -> Result<()> {
         for (s, (name, _)) in Shell::ALL.into_iter().zip(SHELL) {
             if self.get(s.instance(client)).is_none() {
-                self.put(s.instance(client), name, |_| shell::make(s, client), Sys { home: Home { login: login.clone() }, post: post.clone(), file: None, id: s.instance(client) })?;
+                self.put(s.instance(client), name, |_| if s == Shell::Overlay { overlay::make(client) } else { shell::make(s, client) }, Sys { home: Home { login: login.clone() }, post: post.clone(), file: None, id: s.instance(client) })?;
             }
         }
         Ok(())
