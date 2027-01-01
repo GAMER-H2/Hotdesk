@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "dmfl-scene",
@@ -814,15 +814,16 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-meter"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
+ "libc",
  "lift",
  "rustix",
 ]
 
 [[package]]
 name = "hotdesk-recovery"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "dmfl-sdk",
@@ -837,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-rig"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "porthole-ipc",
@@ -849,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -874,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-store"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "fastcdc",
@@ -886,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "hotdesk-terminal"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "dmfl-sdk",
@@ -1271,14 +1272,16 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lift"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/lift#68da7e58e191733b1eacbdfdd8bad8eaeb9aae7c"
+source = "git+https://github.com/GAMER-H2/lift#3dc74e2595156fb54adfad5b21eeeca18dbf6f16"
 dependencies = [
  "anyhow",
  "blake3",
  "bytes",
  "postcard",
  "quinn",
+ "quinn-proto",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_bytes",
@@ -1730,7 +1733,7 @@ dependencies = [
 [[package]]
 name = "porthole-ipc"
 version = "0.1.0"
-source = "git+https://github.com/GAMER-H2/porthole#876592f736e6c393c4e024fa4c3a477d5fb4a240"
+source = "git+https://github.com/GAMER-H2/porthole#7873e72e73cd2852ecc0e4e3aadc6e1a3d9179c5"
 dependencies = [
  "anyhow",
  "postcard",

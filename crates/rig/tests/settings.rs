@@ -59,6 +59,24 @@ fn a_mode_is_tried_kept_and_remembered() {
 }
 
 #[test]
+fn the_screen_may_be_told_never_to_wait() {
+    let dir = folder();
+    let s = Server::new(dir.path());
+    let mut a = Pc::with(&s, "Desk PC", (1280, 900), &[("HOTDESK_SESSION", "1")]);
+    a.live();
+    a.launch("settings");
+    let (_, r) = a.wait_window("Settings");
+    pause(700);
+    a.shot("settings-vrr");
+    a.click(r.x + 363.0, r.y + 454.0);
+    let list = s.dir.join("server/devices.json");
+    let kept = || std::fs::read_to_string(&list).is_ok_and(|t| t.replace(' ', "").contains("\"steady\":true"));
+    until("the server to remember it", || kept().then_some(()));
+    pause(500);
+    a.shot("settings-vrr-never");
+}
+
+#[test]
 fn storage_can_be_chosen() {
     let dir = folder();
     let s = Server::new(dir.path());

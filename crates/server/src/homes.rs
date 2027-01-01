@@ -12,7 +12,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use lift::{ClientId, Failure, HomeRequest, Login, Moment, Name, Part, Place, Response, Room, RunId, Stat, Time};
+use hotdesk_store::{pack, squeeze};
+use lift::{ClientId, Failure, HomeRequest, Login, Moment, Name, Part, Place, Response, Room, RunId, Stat, Time, Whole};
 use rustix::{
     fs::{self, AtFlags, FallocateFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Timespec, Timestamps},
     io::Errno,
@@ -88,6 +89,29 @@ fn exactly(dir: &OwnedFd, name: &OsStr, m: u32) -> Res<()> {
     if m & 0o022 != 0 { fs::chmodat(dir, name, mode(m), AtFlags::empty()).map_err(os) } else { Ok(()) }
 }
 
+fn part(f: &File, at: u64, len: usize) -> Res<Vec<u8>> {
+    let mut b = vec![0; len.min(READ)];
+    let mut got = 0;
+    while got < b.len() {
+        match f.read_at(&mut b[got..], at + got as u64) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    b.truncate(got);
+    Ok(b)
+}
+
+/// If the file is the same after reading as the PC knows it, it was the same while reading.
+fn packed(f: &File, at: u64, len: usize) -> Res<Response> {
+    let b = part(f, at, len)?;
+    let stat = stat(&fs::fstat(f).map_err(os)?);
+    let (zstd, data) = squeeze(b);
+    Ok(Response::Packed { stat, zstd, data })
+}
+
 impl Session {
     fn file(&self, n: u64) -> Res<Arc<File>> {
         self.files.lock().unwrap().get(&n).cloned().ok_or(Failure::NotOpen)
@@ -151,21 +175,8 @@ impl Session {
     fn run(&self, r: HomeRequest) -> Res<Response> {
         // These need no rights, because the file is open already.
         match r {
-            HomeRequest::Read { file, at, len } => {
-                let f = self.file(file)?;
-                let mut b = vec![0; (len as usize).min(READ)];
-                let mut got = 0;
-                while got < b.len() {
-                    match f.read_at(&mut b[got..], at + got as u64) {
-                        Ok(0) => break,
-                        Ok(n) => got += n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(io(e)),
-                    }
-                }
-                b.truncate(got);
-                return Ok(Response::Blob(b));
-            }
+            HomeRequest::Read { file, at, len } => return part(&*self.file(file)?, at, len as usize).map(Response::Blob),
+            HomeRequest::Fetch { file, at, len } => return packed(&*self.file(file)?, at, len as usize),
             HomeRequest::Write { file, parts } => {
                 let f = self.file(file)?;
                 let now = || Ok::<_, Failure>(stat(&fs::fstat(&*f).map_err(os)?));
@@ -231,6 +242,37 @@ impl Session {
                 }
                 return self.stat(&home, &Place::Open(file)).map(Response::Stat);
             }
+            HomeRequest::Begin { file, path, most } => {
+                let (dir, name) = place(&home, &path)?;
+                let f: File = fs::openat(&dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(os)?.into();
+                let s = fs::fstat(&f).map_err(os)?;
+                let all = FileType::from_raw_mode(s.st_mode) == FileType::RegularFile && s.st_size as u64 <= most as u64;
+                let r = packed(&f, 0, if all { s.st_size as usize } else { 0 })?;
+                self.files.lock().unwrap().insert(file, Arc::new(f));
+                return Ok(r);
+            }
+            HomeRequest::Small { path, names } => {
+                let (dir, name) = place(&home, &path)?;
+                let dir = fs::openat(dir, name, FOLDER | OFlags::NOFOLLOW, Mode::empty()).map_err(os)?;
+                let (mut all, mut left) = (vec![], READ);
+                for n in names {
+                    let one = || {
+                        // Only a name, and no way to somewhere else.
+                        let name = Some(OsStr::from_bytes(&n.0)).filter(|n| !n.as_bytes().contains(&b'/') && !matches!(n.as_bytes(), b"" | b"." | b".."))?;
+                        let f: File = fs::openat(&dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok()?.into();
+                        let s = fs::fstat(&f).ok().filter(|s| FileType::from_raw_mode(s.st_mode) == FileType::RegularFile && s.st_size as usize <= left)?;
+                        let data = part(&f, 0, s.st_size as usize).ok()?;
+                        let stat = stat(&fs::fstat(&f).ok()?);
+                        (data.len() as u64 == stat.size).then_some((stat, data))
+                    };
+                    if let Some((stat, data)) = one() {
+                        left -= data.len();
+                        all.push(Whole { name: n, stat, data });
+                    }
+                }
+                let all = postcard::to_stdvec(&all).map_err(|e| Failure::Other(e.to_string()))?;
+                return pack(&all).map(Response::Files).map_err(|e| Failure::Other(e.to_string()));
+            }
             HomeRequest::Set { place, size, mode, atime, mtime } => {
                 self.set(&home, &place, size, mode, atime, mtime)?;
                 return self.stat(&home, &place).map(Response::Stat);
@@ -270,7 +312,7 @@ impl Session {
                 let flags = RenameFlags::from_bits(flags).ok_or(os(Errno::INVAL))?;
                 fs::renameat_with(a, x, b, y, flags).map_err(os)?;
             }
-            HomeRequest::Read { .. } | HomeRequest::Write { .. } | HomeRequest::Sync { .. } | HomeRequest::Reserve { .. } | HomeRequest::Close { .. } => unreachable!("answered above"),
+            HomeRequest::Read { .. } | HomeRequest::Fetch { .. } | HomeRequest::Write { .. } | HomeRequest::Sync { .. } | HomeRequest::Reserve { .. } | HomeRequest::Close { .. } => unreachable!("answered above"),
         }
         Ok(Response::Ok)
     }
@@ -363,6 +405,32 @@ mod tests {
         // The app has gone on elsewhere.
         h.keep(|r| *r != 5);
         assert!(matches!(read(), Response::Error(Failure::Over)));
+    }
+
+    #[test]
+    fn many_files_come_at_once_and_compressed() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("in")).unwrap();
+        let text = "the same again ".repeat(5000);
+        std::fs::write(t.path().join("in/a"), &text).unwrap();
+        std::fs::write(t.path().join("in/b"), "b").unwrap();
+        std::fs::write(t.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink("../secret", t.path().join("in/link")).unwrap();
+        let h = homes(t.path());
+        let names = ["b", "no", "link", "../secret", "..", "", "a"].map(name).to_vec();
+        let Response::Files(z) = h.answer(1, 5, 0, HomeRequest::Small { path: name("in"), names }) else { panic!() };
+        let all: Vec<Whole> = postcard::from_bytes(&hotdesk_store::unsqueeze(true, z, 1 << 20).unwrap()).unwrap();
+        assert_eq!(all.iter().map(|w| (&w.name.0[..], w.data.len() as u64, w.stat.size)).collect::<Vec<_>>(), [(&b"b"[..], 1, 1), (b"a", 75_000, 75_000)]);
+
+        let begin = |file, most| h.answer(1, 5, 0, HomeRequest::Begin { file, path: name("in/a"), most });
+        let Response::Packed { stat, zstd: true, data } = begin(3, 1 << 17) else { panic!() };
+        assert!(stat.size == 75_000 && data.len() < 1000);
+        assert!(matches!(begin(4, 100), Response::Packed { stat, data, .. } if data.is_empty() && stat.size == 75_000), "only if it is small");
+        for file in [3, 4] {
+            let Response::Packed { zstd, data, .. } = h.answer(1, 5, 0, HomeRequest::Fetch { file, at: 74_990, len: 100 }) else { panic!() };
+            assert!(!zstd && data == text.as_bytes()[74_990..]);
+        }
+        assert!(matches!(h.answer(1, 5, 0, HomeRequest::Begin { file: 9, path: name("in/link"), most: 9 }), Response::Error(_)));
     }
 
     #[test]

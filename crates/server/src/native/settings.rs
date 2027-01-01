@@ -67,6 +67,7 @@ impl Settings {
                 cx.set(n, Value::list([]));
             }
             cx.set("storage", "");
+            cx.set("vrr", Value::Null);
             return cx.set("volume", Value::Null);
         };
         let st = k.local.storage;
@@ -90,6 +91,7 @@ impl Settings {
         let mut scales = vec![pick(auto, 0u64.into(), if auto { format!("Automatic ({:.0}%)", scale * 100.0) } else { "Automatic".into() })];
         scales.extend([100u64, 125, 150, 175, 200, 250, 300].map(|n| pick(!auto && (scale * 100.0).round() as u64 == n, n.into(), format!("{n}%"))));
         cx.set("scales", Value::list(if look.is_some() { scales } else { vec![] }));
+        cx.set("vrr", k.vrr.map_or(Value::Null, Value::from));
         let sound = k.pc.sound.as_ref();
         cx.set("volume", sound.map_or(Value::Null, |x| (x.volume as u64).into()));
         cx.set("muted", sound.is_some_and(|x| x.muted));
@@ -124,6 +126,7 @@ impl Logic for Settings {
             }
             ("rate", Some(l)) if l.mode.rate != n as u32 => PcAsk::Display(Display { monitor: Some(l.monitor), mode: Some(Mode { rate: n as u32, ..l.mode }), ..d }, true),
             ("scale", Some(_)) => PcAsk::Display(Display { scale: (n >= 50.0).then_some(n as f32 / 100.0), ..d }, false),
+            ("wait", _) => PcAsk::Vrr(args[0].truthy()),
             ("setVolume", _) => PcAsk::Sound(SoundChange::Volume(n.clamp(0.0, 100.0) as u32)),
             ("mute", _) => PcAsk::Sound(SoundChange::Mute(args[0].truthy())),
             ("store", _) => match STORAGE.iter().find(|s| s.0 == text) {

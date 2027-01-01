@@ -65,7 +65,9 @@ pub struct Session {
     /// What the server knows about this PC, if it wants to know.
     pc: Pc,
     tells: bool,
+    airs: bool,
     display: Option<p::Display>,
+    vrr: bool,
     speaker: Option<Speaker>,
     leaving: bool,
     cfg: Config,
@@ -192,7 +194,9 @@ impl Session {
             locals: HashMap::new(),
             pc: Pc { leaves: cfg.session, ..Pc::default() },
             tells: false,
+            airs: false,
             display: None,
+            vrr: true,
             speaker,
             leaving: false,
             cfg,
@@ -288,6 +292,9 @@ impl Session {
     fn figures(&self, machine: Machine) {
         if self.trouble.is_none() {
             let screen = self.pace.as_ref().filter(|p| p.0.elapsed().as_secs_f32() < 2.5).map(|p| p.1.clone());
+            if self.airs {
+                self.ctx.link.send(ToServer::Air(hotdesk_meter::air()));
+            }
             self.ctx.link.send(ToServer::Figures(Box::new(Figures { machine, screen, reads: figures::take(self.ctx.link.rtt()) })));
         }
     }
@@ -330,6 +337,8 @@ impl Session {
                 tracing::info!("connected to {}", w.server);
                 self.more = w.features.iter().any(|f| f == "local");
                 self.ctx.reserves.store(w.features.iter().any(|f| f == "reserve"), std::sync::atomic::Ordering::Relaxed);
+                self.ctx.packs.store(w.features.iter().any(|f| f == "packed"), std::sync::atomic::Ordering::Relaxed);
+                self.airs = w.features.iter().any(|f| f == "wifi");
                 self.tells = w.features.iter().any(|f| f == "pc");
                 if !w.features.iter().any(|f| f == "figures") {
                     self.overlay(false);
@@ -434,6 +443,10 @@ impl Session {
                 self.display = Some(d.clone());
                 self.port(p::FromSession::Display(d));
             }
+            ToClient::Vrr(on) => {
+                self.vrr = on;
+                self.port(p::FromSession::Vrr(on));
+            }
             ToClient::Sound(c) => self.sound(sound::Do::Set(c)),
             ToClient::Leave => self.leave(false),
             ToClient::Overlay(on) => self.overlay(on),
@@ -531,6 +544,7 @@ impl Session {
                 if let Some(d) = self.display.clone() {
                     self.port(p::FromSession::Display(d));
                 }
+                self.port(p::FromSession::Vrr(self.vrr));
                 (self.sent, self.seen) = (None, 0);
                 if self.meter.is_some() {
                     self.port(p::FromSession::Watch(true));

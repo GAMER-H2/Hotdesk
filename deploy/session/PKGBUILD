@@ -1,6 +1,6 @@
 # Packs programs that are compiled already. See the target "package" in ../Dockerfile.
 pkgname=hotdesk-client
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
 pkgdesc="Log in to the desktop on your Hotdesk server"
 arch=(x86_64)

@@ -2,11 +2,12 @@
 
 use std::{
     fs,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use lift::{Gpu, Machine};
+use lift::{Air, Gpu, Machine};
 
 /// Looks at the graphics card in a second, whose driver only tells about the moment.
 const LOOKS: u32 = 5;
@@ -94,6 +95,26 @@ fn network(dev: &str, real: impl Fn(&str) -> bool) -> (u64, u64) {
 fn signal(wireless: &str) -> Option<f32> {
     let level = wireless.lines().nth(2)?.split_whitespace().nth(3)?;
     level.trim_end_matches('.').parse().ok().filter(|n| *n < 0.0)
+}
+
+/// What the Wi-Fi is set to, if this computer uses one.
+pub fn air() -> Option<Air> {
+    let all = read("/proc/net/wireless")?;
+    let card = all.lines().nth(2)?.split_once(':')?.0.trim();
+    // Requests of Linux's older interface: 16 bytes for the name of the card, and 16 for the answer.
+    let ask = |what: u32| {
+        let mut r = [0u8; 32];
+        r.get_mut(..card.len()).filter(|n| n.len() < 16)?.copy_from_slice(card.as_bytes());
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        // Safety: these requests are of this size, and the kernel keeps nothing of it.
+        let done = unsafe { libc::ioctl(s.as_raw_fd(), what as _, r.as_mut_ptr()) };
+        (done == 0).then(|| (i32::from_ne_bytes(r[16..20].try_into().unwrap()), i16::from_ne_bytes(r[20..22].try_into().unwrap())))
+    };
+    const RATE: u32 = 0x8b21;
+    const FREQUENCY: u32 = 0x8b05;
+    let (rate, _) = ask(RATE)?;
+    let (m, e) = ask(FREQUENCY)?;
+    Some(Air { mbit: rate as f32 / 1e6, mhz: (m as f64 * 10f64.powi(e.into()) / 1e6) as u32 })
 }
 
 fn sensor(hwmon: &Path, names: &[&str]) -> Option<PathBuf> {

@@ -170,6 +170,7 @@ async fn run() -> Result<()> {
         run: cfg.run.clone(),
         user: cfg.user,
         reserves: false.into(),
+        packs: false.into(),
         sound: sound::folder().filter(|_| cfg.user.is_none()),
         pin: cfg.pin(),
         mounts: Mutex::default(),

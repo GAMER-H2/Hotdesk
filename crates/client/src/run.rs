@@ -51,6 +51,8 @@ pub struct Ctx {
     pub user: Option<u32>,
     /// Whether the server can reserve room for files.
     pub reserves: AtomicBool,
+    /// Whether it can send more than one file at once, and compressed.
+    pub packs: AtomicBool,
     /// Folder with the sockets of the sound services.
     pub sound: Option<PathBuf>,
     /// Where the ID of the server is.
@@ -210,7 +212,7 @@ async fn whole(ctx: &Arc<Ctx>, s: &StartApp, procs: &Arc<Procs>, mut orders: Unb
     let server = fs::read(&ctx.pin).map_or(Hash([0; 32]), |b| Hash::of(&b));
     let drive = ctx.drive.then(|| (ctx.cache.clone(), server));
     let reserves = ctx.reserves.load(Ordering::Relaxed);
-    let home = Home::mount(ctx.link.clone(), s.run, &s.login, &home_at, here, drive, reserves, tokio::runtime::Handle::current())?;
+    let home = Home::mount(ctx.link.clone(), s.run, &s.login, &home_at, here, drive, reserves, ctx.packs.load(Ordering::Relaxed), tokio::runtime::Handle::current())?;
     let trace = files.trace();
     let r = async {
         let x11 = X11::listen(ctx, &wayland).inspect_err(|e| tracing::warn!("no X11 for {}: {e:#}", s.app)).ok();

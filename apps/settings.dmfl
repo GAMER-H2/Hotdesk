@@ -7,6 +7,7 @@
   server let sizes = []
   server let rates = []
   server let scales = []
+  server let vrr = null
   server let outputs = []
   server let volume = null
   server let muted = false
@@ -20,6 +21,7 @@
   server fn size(id)
   server fn rate(id)
   server fn scale(id)
+  server fn wait(on)
   server fn setVolume(percent)
   server fn mute(on)
   server fn output(id)
@@ -69,6 +71,16 @@
               {#each scales as s (s.id)}<button class:on={s.on} onclick={() => scale(s.id)}>{s.name}</button>{/each}
             </div>
           </section>
+          {#if vrr != null}
+            <section>
+              <h2>Variable refresh rate in games</h2>
+              <div class="picks">
+                <button class:on={vrr} onclick={() => wait(true)}>If the monitor can</button>
+                <button class:on={!vrr} onclick={() => wait(false)}>Never</button>
+              </div>
+              <span class="dim">Smoother when a game is slow. Some monitors flicker or get brighter with it, mostly while a game loads.</span>
+            </section>
+          {/if}
         {/if}
       </div>
     {/if}

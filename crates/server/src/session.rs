@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use dmfl_sdk::scene::{Down, Up, decode, encode};
-use hotdesk_store::pack;
+use hotdesk_store::{length, pack};
 use lift::{
     auth::{self, Side},
     quinn::{Connection, RecvStream, SendStream},
@@ -43,6 +43,9 @@ pub struct Device {
     /// How its monitors are to be used.
     #[serde(default)]
     pub display: Display,
+    /// Its screen never waits for a game.
+    #[serde(default)]
+    pub steady: bool,
 }
 
 /// Whether a PC may come in.
@@ -653,6 +656,7 @@ impl Server {
                 Ok(Ok(ToServer::Do { op, action })) => self.act(me, op, action),
                 Ok(Ok(ToServer::Pc(p))) => self.told(me, &h.name, *p),
                 Ok(Ok(ToServer::Local(l))) => self.told_more(me, l),
+                Ok(Ok(ToServer::Air(a))) => self.air(me, a),
                 Ok(Ok(ToServer::Figures(f))) => self.figures(me, *f),
                 Ok(Ok(ToServer::Hello(_))) => break "greeted twice".into(),
                 Ok(Err(e)) => break format!("{e:#}"),
@@ -758,16 +762,24 @@ impl Server {
                             let a = match r {
                                 Request::Home { run, op, what } => {
                                     let saved: usize = if let HomeRequest::Write { parts, .. } = &what { parts.iter().map(|p| p.data.len()).sum() } else { 0 };
-                                    let file = match &what {
-                                        HomeRequest::Read { file, .. } | HomeRequest::Write { file, .. } => *file,
-                                        _ => 0,
+                                    let (file, folder) = match &what {
+                                        HomeRequest::Read { file, .. } | HomeRequest::Write { file, .. } | HomeRequest::Fetch { file, .. } | HomeRequest::Begin { file, .. } => (*file, None),
+                                        HomeRequest::Small { path, .. } => (0, Some(format!("{}/…", String::from_utf8_lossy(&path.0)))),
+                                        _ => (0, None),
                                     };
                                     let a = s.homes.answer(me, run, op, what);
-                                    let name = || s.homes.path(me, run, file);
+                                    let name = || folder.or_else(|| s.homes.path(me, run, file));
+                                    let (size, sent) = match &a {
+                                        Response::Blob(b) => (b.len(), b.len()),
+                                        Response::Packed { zstd, data, .. } => (if *zstd { length(data) } else { data.len() }, data.len()),
+                                        Response::Files(z) => (length(z), z.len()),
+                                        _ => (0, 0),
+                                    };
                                     if saved > 0 {
                                         traffic.count(&traffic.saved, saved, name);
-                                    } else if let Response::Blob(b) = &a {
-                                        traffic.count(&traffic.files, b.len(), name);
+                                    } else if size > 0 {
+                                        traffic.count(&traffic.files, size, name);
+                                        traffic.shrunk.fetch_add((size - sent.min(size)) as u64, std::sync::atomic::Ordering::Relaxed);
                                     }
                                     a
                                 }

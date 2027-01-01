@@ -106,6 +106,38 @@ pub fn pack(data: &[u8]) -> Result<Vec<u8>> {
     Ok(zstd::bulk::compress(data, 1)?)
 }
 
+/// A part of any file, and whether it is compressed. Much of what games have is already, so that isn't tried in full.
+pub fn squeeze(data: Vec<u8>) -> (bool, Vec<u8>) {
+    const TRY: usize = 16 << 10;
+    let worth = |z: &[u8], n: usize| z.len() < n - n / 16;
+    let try_it = |d: &[u8]| zstd::bulk::compress(d, 1).ok().filter(|z| worth(z, d.len()));
+    if data.len() < 512 {
+        return (false, data);
+    }
+    if data.len() > 4 * TRY {
+        // At three places, as a file often begins unlike the rest of it.
+        let at = |i: usize| &data[(data.len() - TRY) / 2 * i..][..TRY];
+        if (0..3).all(|i| try_it(at(i)).is_none()) {
+            return (false, data);
+        }
+    }
+    match try_it(&data) {
+        Some(z) => (true, z),
+        None => (false, data),
+    }
+}
+
+/// How long something is that was compressed here, once it is unpacked.
+pub fn length(z: &[u8]) -> usize {
+    zstd::zstd_safe::get_frame_content_size(z).ok().flatten().map_or(z.len(), |n| n as usize)
+}
+
+/// The other way round, for what can't be larger than this.
+pub fn unsqueeze(zstd: bool, data: Vec<u8>, most: usize) -> Result<Vec<u8>> {
+    ensure!(zstd || data.len() <= most, "more than was asked for");
+    Ok(if zstd { zstd::bulk::decompress(&data, most)? } else { data })
+}
+
 /// Unpacks a chunk that came from elsewhere, and checks it.
 pub fn open_chunk(h: &Hash, z: &[u8]) -> Result<Vec<u8>> {
     let d = match zstd::bulk::decompress(z, MAX) {
@@ -119,6 +151,20 @@ pub fn open_chunk(h: &Hash, z: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_gets_smaller_is_compressed() {
+        let text = b"all of this is the same. ".repeat(10_000);
+        // Nothing repeats in hashes.
+        let noise: Vec<u8> = (0..8000u32).flat_map(|i| Hash::of(&i.to_le_bytes()).0).collect();
+        for (d, small) in [(text.clone(), true), (noise.clone(), false), (b"short".to_vec(), false), ([noise, text].concat(), true)] {
+            let (zstd, z) = squeeze(d.clone());
+            assert_eq!(zstd, small);
+            assert_eq!(if zstd { length(&z) } else { z.len() }, d.len());
+            assert!(z.len() <= d.len() && unsqueeze(zstd, z.clone(), d.len()).unwrap() == d);
+            assert!(unsqueeze(zstd, z, d.len() - 1).is_err());
+        }
+    }
 
     #[test]
     fn lists_cannot_reach_outside() {

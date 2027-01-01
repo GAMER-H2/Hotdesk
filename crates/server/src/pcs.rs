@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use lift::*;
 
-use crate::session::Server;
+use crate::session::{Device, Server};
 
 /// Time to say that a new mode works, before the old one comes back.
 const TRIAL: Duration = Duration::from_secs(15);
@@ -20,6 +20,8 @@ pub struct Known {
     pub display: Display,
     /// What comes back if nobody keeps the new one, and its number.
     pub trial: Option<(Display, u64)>,
+    /// Whether its screen may wait for a game, if it can be told.
+    pub vrr: Option<bool>,
 }
 
 /// What someone wants from a PC.
@@ -27,14 +29,15 @@ pub enum PcAsk {
     /// `true` if it could leave the screen black, so it has to be confirmed.
     Display(Display, bool),
     Keep(bool),
+    Vrr(bool),
     Sound(SoundChange),
     Storage(Storage),
     Leave,
 }
 
 impl Server {
-    fn device_display(&self, c: ClientId) -> Display {
-        self.devices.lock().unwrap().values().find(|d| d.client == c).map(|d| d.display.clone()).unwrap_or_default()
+    fn device(&self, c: ClientId) -> Device {
+        self.devices.lock().unwrap().values().find(|d| d.client == c).cloned().unwrap_or_default()
     }
 
     /// A PC says what it has.
@@ -48,14 +51,19 @@ impl Server {
                     None
                 }
                 None => {
-                    let display = self.device_display(client);
-                    all.insert(client, Known { client, name: name.into(), pc, local: Local::default(), display: display.clone(), trial: None });
-                    Some(display)
+                    let d = self.device(client);
+                    let vrr = self.has(client, "vrr").then_some(!d.steady);
+                    all.insert(client, Known { client, name: name.into(), pc, local: Local::default(), display: d.display.clone(), trial: None, vrr });
+                    Some((d.display, vrr))
                 }
             }
         };
-        if let Some(d) = first.filter(|d| *d != Display::default()) {
-            self.send(client, ToClient::Display(d));
+        if let Some((d, vrr)) = first {
+            if d != Display::default() {
+                self.send(client, ToClient::Display(d));
+            }
+            // It may have been told otherwise before the server was restarted.
+            vrr.into_iter().for_each(|on| self.send(client, ToClient::Vrr(on)));
         }
         self.refresh_shells();
     }
@@ -75,6 +83,15 @@ impl Server {
         match a {
             PcAsk::Display(d, risky) => self.display(c, d, risky),
             PcAsk::Keep(yes) => self.keep(c, yes, None),
+            PcAsk::Vrr(on) => {
+                match self.pcs.lock().unwrap().get_mut(&c).and_then(|k| k.vrr.as_mut()) {
+                    Some(v) => *v = on,
+                    None => return,
+                }
+                self.send(c, ToClient::Vrr(on));
+                self.remember(c, |x| x.steady = !on);
+                self.refresh_shells();
+            }
             PcAsk::Sound(s) => self.send(c, ToClient::Sound(s)),
             // The PC keeps this choice, because it needs it before it can ask anyone.
             PcAsk::Storage(s) => {
@@ -115,7 +132,7 @@ impl Server {
                     }
                 });
             }
-            None => self.remember(c, d),
+            None => self.remember(c, |x| x.display = d),
         }
         self.refresh_shells();
     }
@@ -132,16 +149,16 @@ impl Server {
             k.display.clone()
         };
         match yes {
-            true => self.remember(c, now),
+            true => self.remember(c, |x| x.display = now),
             false => self.send(c, ToClient::Display(now)),
         }
         self.refresh_shells();
     }
 
-    fn remember(&self, c: ClientId, d: Display) {
+    fn remember(&self, c: ClientId, what: impl FnOnce(&mut Device)) {
         let mut all = self.devices.lock().unwrap();
         if let Some(x) = all.values_mut().find(|x| x.client == c) {
-            x.display = d;
+            what(x);
             self.save_devices(&all);
         }
     }

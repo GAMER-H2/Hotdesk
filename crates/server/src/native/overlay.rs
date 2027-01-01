@@ -87,9 +87,10 @@ fn show(cx: &mut Cx, t: &Tick) {
     let brief = |m: &Machine| format!("CPU {:.0}%{}", m.cpu, gpu(m));
     let here = pc.map_or(String::new(), |p| format!("This PC: {}.  ", brief(&p.machine)));
     cx.set("brief", format!("{here}Server: {}.  ↓ {}", brief(&t.server), rate(t.wire.0)));
-    let signal = pc.and_then(|p| p.machine.signal).map_or(String::new(), |s| format!(", Wi-Fi {s:.0} dBm"));
-    let lost = if t.lost > 0 { format!(", {} packets lost", t.lost) } else { String::new() };
-    cx.set("link", format!("↓ {}  ↑ {}, {:.1} ms{lost}{signal}", rate(t.wire.0), rate(t.wire.1), pc.map_or(0.0, |p| p.reads.rtt)));
+    let air = t.air.map_or("Wi-Fi".into(), |a| format!("{:.0} Mbit/s", a.mbit));
+    let signal = pc.and_then(|p| p.machine.signal).map_or(String::new(), |s| format!(", {air} at {s:.0} dBm"));
+    let lost = if t.lost > 0 { format!(", {} lost", t.lost) } else { String::new() };
+    cx.set("link", format!("↓ {}  ↑ {}, {:.1} ms{signal}{lost}", rate(t.wire.0), rate(t.wire.1), pc.map_or(0.0, |p| p.reads.rtt)));
     let f = &t.flow;
     cx.set("flow", format!("programs {}, files {}, saved {}, windows {}", rate(f.programs), rate(f.files), rate(f.saved), rate(f.windows)));
     let waits = pc.map(|p| p.reads).filter(|r| r.waits > 0).map_or("No app waited for the server".into(), |r| format!("Apps waited {} times for the server, at most {:.0} ms", r.waits, r.longest));

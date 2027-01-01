@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use lift::{ClientId, Figures, Gpu, Login, Machine, Shell, ToClient, quinn::Connection};
+use lift::{Air, ClientId, Figures, Gpu, Login, Machine, Shell, ToClient, quinn::Connection};
 
 use crate::{logins::{self, As}, session::Server};
 
@@ -34,6 +34,8 @@ pub struct Traffic {
     pub programs: AtomicU64,
     pub files: AtomicU64,
     pub saved: AtomicU64,
+    /// What of those files didn't have to be sent, because they were compressed on the way.
+    pub shrunk: AtomicU64,
     /// Of windows that the server draws.
     pub windows: AtomicU64,
     requests: AtomicU32,
@@ -50,6 +52,7 @@ pub struct Flow {
     pub programs: u64,
     pub files: u64,
     pub saved: u64,
+    pub shrunk: u64,
     pub windows: u64,
     pub requests: u32,
     /// Milliseconds the server took for an answer at most.
@@ -84,6 +87,7 @@ impl Traffic {
             programs: get(&self.programs),
             files: get(&self.files),
             saved: get(&self.saved),
+            shrunk: get(&self.shrunk),
             windows: get(&self.windows),
             requests: (self.requests.swap(0, Relaxed) as f64 / secs).round() as u32,
             slowest: self.slowest.swap(0, Relaxed) as f32 / 1000.0,
@@ -108,6 +112,7 @@ pub struct Tick {
     pub front: String,
     /// Where this is written, as people write it.
     pub log: String,
+    pub air: Option<Air>,
 }
 
 /// Names of the columns and what is in them.
@@ -159,6 +164,8 @@ impl Tick {
         let reads = self.pc.as_ref().map(|p| p.reads);
         out.extend([
             num("pc_wifi_dbm", self.pc.as_ref().and_then(|p| p.machine.signal).map(f64::from)),
+            num("pc_wifi_link_mbit_s", self.air.map(|a| a.mbit as f64)),
+            num("pc_wifi_mhz", self.air.map(|a| a.mhz as f64)),
             num("to_pc_mb_s", mb(self.wire.0)),
             num("from_pc_mb_s", mb(self.wire.1)),
             ("lost_packets".into(), self.lost.to_string()),
@@ -166,6 +173,7 @@ impl Tick {
             num("programs_mb_s", mb(f.programs)),
             num("files_mb_s", mb(f.files)),
             num("saved_mb_s", mb(f.saved)),
+            num("not_sent_as_compressed_mb_s", mb(f.shrunk)),
             num("windows_mb_s", mb(f.windows)),
             ("requests_s".into(), f.requests.to_string()),
             num("slowest_answer_ms", Some(f.slowest as f64)),
@@ -195,6 +203,7 @@ struct Open {
     file: fs::File,
     log: String,
     figures: Option<(Instant, Figures)>,
+    air: Option<Air>,
     /// When the PC was last there.
     here: Instant,
     /// The connection, and what had gone over it.
@@ -261,7 +270,7 @@ impl Server {
         self.traffic(c).watched.store(true, Relaxed);
         let start = {
             let mut o = self.overlays.lock().unwrap();
-            o.open.insert(c, Open { login: login.name, file, log, figures: None, here: Instant::now(), wire: Default::default() });
+            o.open.insert(c, Open { login: login.name, file, log, figures: None, air: None, here: Instant::now(), wire: Default::default() });
             !std::mem::replace(&mut o.running, true)
         };
         if start {
@@ -289,6 +298,12 @@ impl Server {
     pub fn figures(&self, c: ClientId, f: Figures) {
         if let Some(o) = self.overlays.lock().unwrap().open.get_mut(&c) {
             o.figures = Some((Instant::now(), f));
+        }
+    }
+
+    pub fn air(&self, c: ClientId, a: Option<Air>) {
+        if let Some(o) = self.overlays.lock().unwrap().open.get_mut(&c) {
+            o.air = a;
         }
     }
 
@@ -320,6 +335,7 @@ impl Server {
                     o.wire = *w;
                 }
                 t.pc = o.figures.as_ref().filter(|f| f.0.elapsed() < OLD).map(|f| f.1.clone());
+                t.air = o.air.filter(|_| t.pc.is_some());
                 let r = o.file.write_all(line(t.row().into_iter().map(|c| c.1)).as_bytes());
                 if let Err(e) = &r {
                     tracing::warn!("{}: {e}", o.log);

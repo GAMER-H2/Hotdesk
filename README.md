@@ -173,13 +173,16 @@ server up, logs, a shell, logging out and power.
 - A PC fetches the parts of a program as it needs them, and an app starts before all of them have
   arrived. When you update a package, PCs only fetch what changed.
 - The home folder is never copied. Apps on a PC read and write it on the server, so everything sees
-  the same files at once.
+  the same files at once. Files of games that nobody changed for 40 seconds are the exception: a PC asks about them
+  every 10 seconds, so a change by another PC can take that long to show.
 - The reasons behind the design are in [docs/decisions](docs/decisions).
 
 ## Good to know
 
 - **Measured** with two simulated PCs on one machine: a letter typed on one shows on the other
   after 6 ms, and dragging a window feels the same with 50 ms to the server as with none.
+- **Files of a game**, over a simulated Wi-Fi of 500 Mbit/s that loses 1 packet in 500: 60 MB/s for large ones, and 1 ms for
+  each small one. Before 0.7 it was 9 MB/s and 14 ms.
 - **Tried** on a real PC with CachyOS: YouTube in 4K at 60 frames, and SuperTuxKart in 1440p at
   165, with no difference anyone could feel.
 - **Cyberpunk 2077** runs with Steam and Proton on the same PC, about as fast as it should. Its first start took ten
@@ -187,6 +190,9 @@ server up, logs, a shell, logging out and power.
 - **Only x86-64 PCs with AMD or Intel graphics.** For NVIDIA there is no driver yet.
 - **Missing:** a desktop across several screens, Bluetooth, screen sharing,
   starting PCs over the network, and encryption of programs on a PC's drive.
+- If the screen flickers or gets brighter in games, set **Settings > Display > Variable refresh rate** to **Never**.
+- Wi-Fi is the limit for most PCs. **Performance** shows what it is set to, of which about half gets through. A cable
+  brings up to 110 MB/s.
 - Large games only fit with programs on the drive.
 - Logins protect files from each other on the server, but `sudo` can do anything there, and a PC can do
   whatever its login can. So only let PCs in that you trust.

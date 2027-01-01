@@ -8,4 +8,5 @@ repository.workspace = true
 
 [dependencies]
 lift.workspace = true
+libc = "0.2"
 rustix = { version = "1", features = ["fs"] }

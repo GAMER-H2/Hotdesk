@@ -162,6 +162,8 @@ pub struct Wire {
     pub addr: SocketAddr,
     /// Microseconds one way.
     pub delay: Arc<AtomicU64>,
+    /// As fast as a Wi-Fi and with its losses, instead of as fast as it can.
+    pub wifi: Arc<AtomicBool>,
     pub cut: Arc<AtomicBool>,
     pub bytes: Arc<AtomicU64>,
 }
@@ -171,15 +173,16 @@ impl Wire {
         let near = UdpSocket::bind("127.0.0.1:0").unwrap();
         let far = UdpSocket::bind("127.0.0.1:0").unwrap();
         far.connect(server).unwrap();
-        let w = Self { addr: near.local_addr().unwrap(), delay: Arc::default(), cut: Arc::default(), bytes: Arc::default() };
+        let w = Self { addr: near.local_addr().unwrap(), delay: Arc::default(), wifi: Arc::default(), cut: Arc::default(), bytes: Arc::default() };
         let client = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
         for back in [false, true] {
             let (near, far, client) = (near.try_clone().unwrap(), far.try_clone().unwrap(), client.clone());
-            let (delay, cut, bytes) = (w.delay.clone(), w.cut.clone(), w.bytes.clone());
+            let (delay, wifi, cut, bytes) = (w.delay.clone(), w.wifi.clone(), w.cut.clone(), w.bytes.clone());
             let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
             let (n2, f2, c2) = (near.try_clone().unwrap(), far.try_clone().unwrap(), client.clone());
             std::thread::spawn(move || {
                 let mut b = [0; 65536];
+                let (begun, mut free, mut count) = (Instant::now(), Instant::now(), 0u64);
                 loop {
                     let n = if back {
                         // Refused while the server is down, which the client should hear nothing of.
@@ -191,8 +194,19 @@ impl Wire {
                         n
                     };
                     if !cut.load(Ordering::Relaxed) {
+                        let mut at = Instant::now();
+                        if wifi.load(Ordering::Relaxed) {
+                            // 500 Mbit/s, a queue of 1 MB, every 500th packet lost, and packets that come every 2 ms.
+                            count += 1;
+                            free = free.max(at);
+                            if count.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32 < (1 << 32) / 500 || free - at > Duration::from_millis(16) {
+                                continue;
+                            }
+                            free += Duration::from_nanos((n as u64 + 60) * 16);
+                            at = begun + Duration::from_micros((free - begun).as_micros().next_multiple_of(2000) as u64);
+                        }
                         bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        if tx.send((Instant::now() + Duration::from_micros(delay.load(Ordering::Relaxed)), b[..n].to_vec())).is_err() {
+                        if tx.send((at + Duration::from_micros(delay.load(Ordering::Relaxed)), b[..n].to_vec())).is_err() {
                             return;
                         }
                     }
